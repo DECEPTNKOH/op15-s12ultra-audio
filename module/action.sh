@@ -3,8 +3,13 @@
 
 CUR="$(cat "$STATE/eq_profile" 2>/dev/null || echo clean)"
 if [ "$CUR" = "off" ]; then
-  NEXT="clean"
+  PREV="$(cat "$STATE/eq_profile.prev" 2>/dev/null || echo clean)"
+  case "$PREV" in
+    clean|custom) NEXT="$PREV" ;;
+    *) NEXT="clean" ;;
+  esac
 else
+  atomic_write "$STATE/eq_profile.prev" "$CUR"
   NEXT="off"
 fi
 

@@ -22,6 +22,14 @@ public class S12Peq {
     private static volatile boolean running = true;
     private static volatile DynamicsProcessing activeDp = null;
 
+    private static String stripUnit(String token, String unit) {
+        if (token.length() > unit.length()
+                && token.regionMatches(true, token.length() - unit.length(), unit, 0, unit.length())) {
+            return token.substring(0, token.length() - unit.length());
+        }
+        return token;
+    }
+
     private static double parseFiniteDouble(String token, String name, double min, double max, int lineNo) {
         final double val;
         try {
@@ -34,7 +42,7 @@ public class S12Peq {
         }
         if (val < min || val > max) {
             throw new IllegalArgumentException(
-                String.format(Locale.US, "Строка %d: %s=%.3f вне диапазона [%.1f..%.1f]", lineNo, name, val, min, max)
+                String.format(Locale.US, "Строка %d: %s=%.3f вне диапазона [%.2f..%.1f]", lineNo, name, val, min, max)
             );
         }
         return val;
@@ -51,12 +59,12 @@ public class S12Peq {
             double num = t * t + (A * u / q) * (A * u / q);
             double den = t * t + (u / (A * q)) * (u / (A * q));
             mag2 = num / den;
-        } else if (type == 2) { // LSC
+        } else if (type == 2) { // LSC / LS
             double mid = (A * u2) / (q * q);
             double num = (A - u2) * (A - u2) + mid;
             double den = (1.0 - A * u2) * (1.0 - A * u2) + mid;
             mag2 = (A * A) * (num / den);
-        } else { // HSC
+        } else { // HSC / HS
             double mid = (A * u2) / (q * q);
             double num = (1.0 - A * u2) * (1.0 - A * u2) + mid;
             double den = (A - u2) * (A - u2) + mid;
@@ -121,7 +129,6 @@ public class S12Peq {
         double[] fQ = new double[MAX_FILTERS];
         int fCount = 0;
 
-        // 1. Строгий разбор и валидация пресета до запуска DSP
         BufferedReader br = null;
         try {
             br = new BufferedReader(new FileReader(peqPath));
@@ -137,45 +144,77 @@ public class S12Peq {
                     if (p.length < 2) {
                         throw new IllegalArgumentException("Строка " + lineNo + ": отсутствует значение Preamp");
                     }
-                    preamp = parseFiniteDouble(p[1], "Preamp", MIN_PREAMP_DB, 12.0, lineNo);
-                } else if (p[0].equalsIgnoreCase("Filter")) {
-                    if (p.length < 3) {
+                    String valTok = stripUnit(p[1], "dB");
+                    preamp = parseFiniteDouble(valTok, "Preamp", MIN_PREAMP_DB, 12.0, lineNo);
+                } else if (p[0].equalsIgnoreCase("Filter") || p[0].equalsIgnoreCase("Filter:")) {
+                    int idx = p[0].equalsIgnoreCase("Filter:") ? 1 : 2;
+                    if (p.length <= idx) {
                         throw new IllegalArgumentException("Строка " + lineNo + ": неполная строка Filter");
                     }
-                    if (p[2].equalsIgnoreCase("OFF")) {
+                    if (p[idx].equalsIgnoreCase("OFF")) {
                         continue;
                     }
-                    if (!p[2].equalsIgnoreCase("ON")) {
-                        throw new IllegalArgumentException("Строка " + lineNo + ": ожидалось ON или OFF, получено " + p[2]);
+                    if (!p[idx].equalsIgnoreCase("ON")) {
+                        throw new IllegalArgumentException("Строка " + lineNo + ": ожидалось ON или OFF, получено " + p[idx]);
                     }
-                    if (p.length < 12
-                            || !p[4].equalsIgnoreCase("Fc")
-                            || !p[6].equalsIgnoreCase("Hz")
-                            || !p[7].equalsIgnoreCase("Gain")
-                            || !p[9].equalsIgnoreCase("dB")
-                            || !p[10].equalsIgnoreCase("Q")) {
-                        throw new IllegalArgumentException("Строка " + lineNo + ": неверный формат Filter (ожидается: Filter N: ON PK|LSC|HSC Fc <Hz> Hz Gain <dB> dB Q <Q>)");
+                    if (p.length <= idx + 1) {
+                        throw new IllegalArgumentException("Строка " + lineNo + ": отсутствует тип фильтра");
                     }
 
+                    String typeTok = p[idx + 1];
                     int type;
-                    if (p[3].equalsIgnoreCase("PK")) {
+                    if (typeTok.equalsIgnoreCase("PK")) {
                         type = 1;
-                    } else if (p[3].equalsIgnoreCase("LSC")) {
+                    } else if (typeTok.equalsIgnoreCase("LSC") || typeTok.equalsIgnoreCase("LS")) {
                         type = 2;
-                    } else if (p[3].equalsIgnoreCase("HSC")) {
+                    } else if (typeTok.equalsIgnoreCase("HSC") || typeTok.equalsIgnoreCase("HS")) {
                         type = 3;
                     } else {
-                        throw new IllegalArgumentException("Строка " + lineNo + ": неизвестный тип фильтра '" + p[3] + "' (допустимы PK, LSC, HSC)");
+                        throw new IllegalArgumentException("Строка " + lineNo + ": неизвестный тип фильтра '" + typeTok + "' (допустимы PK, LSC/LS, HSC/HS)");
                     }
 
+                    Double fcVal = null;
+                    Double gainVal = null;
+                    Double qVal = null;
+
+                    int j = idx + 2;
+                    while (j < p.length) {
+                        if (p[j].equalsIgnoreCase("Fc") && j + 1 < p.length) {
+                            fcVal = parseFiniteDouble(stripUnit(p[j + 1], "Hz"), "Fc", 10.0, 24000.0, lineNo);
+                            j += 2;
+                            if (j < p.length && p[j].equalsIgnoreCase("Hz")) j++;
+                        } else if (p[j].equalsIgnoreCase("Gain") && j + 1 < p.length) {
+                            gainVal = parseFiniteDouble(stripUnit(p[j + 1], "dB"), "Gain", -24.0, 24.0, lineNo);
+                            j += 2;
+                            if (j < p.length && p[j].equalsIgnoreCase("dB")) j++;
+                        } else if (p[j].equalsIgnoreCase("Q") && j + 1 < p.length) {
+                            qVal = parseFiniteDouble(p[j + 1], "Q", 0.1, 20.0, lineNo);
+                            j += 2;
+                        } else if (p[j].equalsIgnoreCase("BW") && j + 2 < p.length && p[j + 1].equalsIgnoreCase("Oct")) {
+                            double bw = parseFiniteDouble(p[j + 2], "BW Oct", 0.05, 10.0, lineNo);
+                            double twoPow = Math.pow(2.0, bw);
+                            double computedQ = Math.sqrt(twoPow) / (twoPow - 1.0);
+                            if (Double.isNaN(computedQ) || Double.isInfinite(computedQ) || computedQ < 0.1 || computedQ > 20.0) {
+                                throw new IllegalArgumentException("Строка " + lineNo + ": BW Oct=" + bw + " даёт Q вне диапазона [0.1..20.0]");
+                            }
+                            qVal = computedQ;
+                            j += 3;
+                        } else {
+                            throw new IllegalArgumentException("Строка " + lineNo + ": неожиданный токен '" + p[j] + "' в Filter");
+                        }
+                    }
+
+                    if (fcVal == null || gainVal == null || qVal == null) {
+                        throw new IllegalArgumentException("Строка " + lineNo + ": в Filter требуются Fc, Gain и Q (или BW Oct)");
+                    }
                     if (fCount >= MAX_FILTERS) {
                         throw new IllegalArgumentException("Строка " + lineNo + ": превышен лимит в " + MAX_FILTERS + " фильтров");
                     }
 
                     fType[fCount] = type;
-                    fFc[fCount] = parseFiniteDouble(p[5], "Fc", 10.0, 24000.0, lineNo);
-                    fGain[fCount] = parseFiniteDouble(p[8], "Gain", -24.0, 24.0, lineNo);
-                    fQ[fCount] = parseFiniteDouble(p[11], "Q", 0.1, 20.0, lineNo);
+                    fFc[fCount] = fcVal;
+                    fGain[fCount] = gainVal;
+                    fQ[fCount] = qVal;
                     fCount++;
                 } else {
                     throw new IllegalArgumentException("Строка " + lineNo + ": неизвестная директива '" + p[0] + "'");
@@ -200,7 +239,6 @@ public class S12Peq {
             }
         }
 
-        // 2. Расчёт 32 полос и строгий расчёт суммарного пика (защита от перегрузки)
         int nBands = CUTOFFS.length;
         double[] bandGains = new double[nBands];
         double maxBoostDb = 0.0;
@@ -250,7 +288,6 @@ public class S12Peq {
             return;
         }
 
-        // 3. Применение эффекта и верификация контроля
         Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
             @Override
             public void run() {

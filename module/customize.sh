@@ -6,7 +6,7 @@ MOD_VER="$(grep '^version=' "$MODPATH/module.prop" 2>/dev/null | cut -d= -f2)"
 
 ui_print "=============================================="
 ui_print "  OP15 Чистый USB-звук (S12 Ultra / DT01 PRO) "
-ui_print "  Версия: ${MOD_VER:-v3.2}                    "
+ui_print "  Версия: ${MOD_VER:-v3.3}                    "
 ui_print "=============================================="
 
 MODEL="$(getprop ro.product.model)"
@@ -17,8 +17,16 @@ ui_print "- Устройство: ${MODEL:-неизвестно} / ${DEVICE:-?} 
 
 STATE="/data/adb/s12audio"
 
+if [ ! -f "$MODPATH/s12peq.dex" ]; then
+  abort "! Ошибка: в архиве отсутствует s12peq.dex. Используйте готовый релиз из GitHub Actions."
+fi
+
+if [ ! -x /data/adb/ksu/bin/busybox ] && ! command -v awk >/dev/null 2>&1; then
+  abort "! Ошибка: не найден awk (требуется busybox KernelSU или системный awk)."
+fi
+
 if [ "$MODEL" != "CPH2747" ] && [ ! -f "$STATE/force_install" ]; then
-  abort "! Ошибка: модуль предназначен строго для OnePlus 15 (CPH2747). Для принудительной установки создайте $STATE/force_install"
+  abort "! Ошибка: модуль предназначен строго для OnePlus 15 (CPH2747). Для принудительной установки выполните: mkdir -p $STATE && touch $STATE/force_install"
 fi
 
 REQ_FX="/odm/etc/audio_effects_config.xml"
@@ -70,8 +78,7 @@ chmod 0644 \
   "$MODPATH/presets/clean.txt"
 
 if [ -d /data/adb/ksu/bin ]; then
-  ln -sf /data/adb/modules/op15_s12ultra_dt01pro/bin/s12audio /data/adb/ksu/bin/s12audio
-  ui_print "- Утилита s12audio подключена в /data/adb/ksu/bin/s12audio"
+  ln -sf /data/adb/modules/op15_s12ultra_dt01pro/bin/s12audio /data/adb/ksu/bin/s12audio"
 fi
 
 TERMUX_DIR="/data/data/com.termux/files/usr/bin"
@@ -93,7 +100,7 @@ TEOF
 fi
 
 ui_print "----------------------------------------------"
-ui_print " Установка ${MOD_VER:-v3.2} завершена!"
+ui_print " Установка ${MOD_VER:-v3.3} завершена!"
 ui_print " ВАЖНО: перед перезагрузкой отключите ЦАП     "
 ui_print " DT01 PRO, чтобы встроенный звук занял card0. "
 ui_print "----------------------------------------------"

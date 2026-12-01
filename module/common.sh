@@ -8,7 +8,9 @@ export PATH="/data/adb/ksu/bin:/system/bin:/vendor/bin:/odm/bin:$PATH"
 : "${PATCH_DIR:=$STATE/patched}"
 : "${LOG:=$STATE/module.log}"
 : "${SETTINGS_BIN:=/system/bin/settings}"
-: "${PATCHER_VER:=3.2}"
+: "${PATCHER_VER:=3.3}"
+: "${TARGET_VID:=3302}"
+: "${TARGET_PID:=3344}"
 
 : "${SRC_FX:=/odm/etc/audio_effects_config.xml}"
 : "${SRC_POL:=/odm/etc/audio/audio_module_config_primary.xml}"
@@ -67,6 +69,17 @@ atomic_write() {
   printf '%s\n' "$AW_VAL" > "${AW_DST}.tmp" && mv "${AW_DST}.tmp" "$AW_DST"
 }
 
+find_usb_card() {
+  for c in /proc/asound/card*; do
+    [ -f "$c/usbmixer" ] || continue
+    if grep -qi "0x${TARGET_VID}${TARGET_PID}" "$c/usbmixer" 2>/dev/null; then
+      echo "${c##*card}"
+      return 0
+    fi
+  done
+  return 1
+}
+
 compute_build_sig() {
   printf 'PATCHER_VER=%s\n' "$PATCHER_VER"
   sha256sum "$SRC_FX" "$SRC_POL" "$SRC_VOL" 2>/dev/null
@@ -113,8 +126,12 @@ generate_overlays() {
     return 1
   fi
 
-  # 2. Политика USB: 96 кГц / 24 бит на deep_buffer_out, 24 бит на USB, без spatializer на USB
+  # 2. Политика USB: 96 кГц / 24 бит, один блок профилей на порт, безопасная обработка комментариев
   run_awk -v cf="$CNT_FILE" '
+    /<!--/ && /-->/ {
+      print
+      next
+    }
     /<!--/ && !/-->/ { in_cmt=1 }
     in_cmt {
       print
@@ -128,12 +145,21 @@ generate_overlays() {
       print "            <profile samplingRates=\"48000 96000\" channelLayouts=\"LAYOUT_STEREO\" formatType=\"PCM\" pcmType=\"INT_24_BIT\" />"
       next
     }
-    /<devicePort tagName="usb_device_out"/ || /<devicePort tagName="usb_headset"/ { in_usb=1 }
-    in_usb && /<\/devicePort>/ { in_usb=0 }
+    /<devicePort tagName="usb_device_out"/ || /<devicePort tagName="usb_headset"/ {
+      in_usb=1
+      usb_port_done=0
+    }
+    in_usb && /<\/devicePort>/ {
+      in_usb=0
+      usb_port_done=0
+    }
     in_usb && /pcmType="INT_16_BIT"/ {
-      usb_hit++
-      print "            <profile samplingRates=\"44100 48000 64000 88200 96000 128000 176400 192000\" channelLayouts=\"LAYOUT_MONO LAYOUT_STEREO\" formatType=\"PCM\" pcmType=\"INT_16_BIT\" />"
-      print "            <profile samplingRates=\"44100 48000 64000 88200 96000 128000 176400 192000\" channelLayouts=\"LAYOUT_MONO LAYOUT_STEREO\" formatType=\"PCM\" pcmType=\"INT_24_BIT\" />"
+      if (!usb_port_done) {
+        usb_port_done=1
+        usb_hit++
+        print "            <profile samplingRates=\"44100 48000 64000 88200 96000 128000 176400 192000\" channelLayouts=\"LAYOUT_MONO LAYOUT_STEREO\" formatType=\"PCM\" pcmType=\"INT_16_BIT\" />"
+        print "            <profile samplingRates=\"44100 48000 64000 88200 96000 128000 176400 192000\" channelLayouts=\"LAYOUT_MONO LAYOUT_STEREO\" formatType=\"PCM\" pcmType=\"INT_24_BIT\" />"
+      }
       next
     }
     /sink="usb_device_out"/ || /sink="usb_headset"/ {
@@ -148,15 +174,17 @@ generate_overlays() {
   if [ ! -s "${DST_POL}.tmp" ] \
      || [ "$DB_HIT" -lt 1 ] 2>/dev/null \
      || [ "$USB_HIT" -lt 1 ] 2>/dev/null \
-     || [ "$SPAT_HIT" -lt 1 ] 2>/dev/null \
      || ! grep -q "<modules" "${DST_POL}.tmp" \
      || ! grep -q "</modules>" "${DST_POL}.tmp"; then
     rm -f "${DST_FX}.tmp" "${DST_POL}.tmp"
     log_msg "ОШИБКА: валидация $DST_POL провалена (db=$DB_HIT usb=$USB_HIT spat=$SPAT_HIT)"
     return 1
   fi
+  if [ "$SPAT_HIT" -lt 1 ] 2>/dev/null; then
+    log_msg "ПРЕДУПРЕЖДЕНИЕ: в $SRC_POL не найден ,spatializer на USB-маршрутах (продолжаю)"
+  fi
 
-  # 3. Полная шкала громкости 0.0 дБ только для DEFAULT_MEDIA_VOLUME_CURVE_USB_HEADSET
+  # 3. Полная шкала громкости 0.0 дБ строго внутри DEFAULT_MEDIA_VOLUME_CURVE_USB_HEADSET
   run_awk -v cf="$CNT_FILE" '
     /<reference name="DEFAULT_MEDIA_VOLUME_CURVE_USB_HEADSET">/ {
       in_uv=1
@@ -194,15 +222,22 @@ generate_overlays() {
   UV_HIT="$(cat "$CNT_FILE" 2>/dev/null || echo 0)"
   rm -f "$CNT_FILE"
 
-  SRC_REFS="$(grep -c '</reference>' "$SRC_VOL" 2>/dev/null || echo 0)"
-  DST_REFS="$(grep -c '</reference>' "${DST_VOL}.tmp" 2>/dev/null || echo -1)"
+  SRC_REFS="$(grep -c '</reference>' "$SRC_VOL" 2>/dev/null || true)"
+  DST_REFS="$(grep -c '</reference>' "${DST_VOL}.tmp" 2>/dev/null || true)"
+  HAS_80_0="$(run_awk '
+    /<reference name="DEFAULT_MEDIA_VOLUME_CURVE_USB_HEADSET">/ { in_uv=1; next }
+    in_uv && /<\/reference>/ { in_uv=0 }
+    in_uv && /<point>80,0<\/point>/ { ok=1 }
+    END { print ok + 0 }
+  ' "${DST_VOL}.tmp" 2>/dev/null || echo 0)"
+
   if [ ! -s "${DST_VOL}.tmp" ] \
      || [ "$UV_HIT" -ne 1 ] 2>/dev/null \
-     || [ "$SRC_REFS" != "$DST_REFS" ] \
-     || ! grep -q "</volumeTables>" "${DST_VOL}.tmp" \
-     || ! grep -q "80,0" "${DST_VOL}.tmp"; then
+     || [ -z "$SRC_REFS" ] || [ "$SRC_REFS" != "$DST_REFS" ] \
+     || [ "$HAS_80_0" -ne 1 ] 2>/dev/null \
+     || ! grep -q "</volumeTables>" "${DST_VOL}.tmp"; then
     rm -f "${DST_FX}.tmp" "${DST_POL}.tmp" "${DST_VOL}.tmp"
-    log_msg "ОШИБКА: валидация $DST_VOL провалена (uv=$UV_HIT refs=$SRC_REFS/$DST_REFS)"
+    log_msg "ОШИБКА: валидация $DST_VOL провалена (uv=$UV_HIT refs=$SRC_REFS/$DST_REFS has80=$HAS_80_0)"
     return 1
   fi
 
@@ -252,7 +287,6 @@ detect_audio_route_from_file() {
   run_awk '
     function flush_blk() {
       if (!in_blk) return
-      if (dev ~ /USB_HEADSET|USB_DEVICE/) usb_open=1
       if (active) {
         if (dev ~ /BLUETOOTH_A2DP|BLE_HEADSET|BLE_SPEAKER|BLUETOOTH_SCO/) bt_act=1
         else if (dev ~ /USB_HEADSET|USB_DEVICE/) usb_act=1
@@ -275,7 +309,6 @@ detect_audio_route_from_file() {
       else if (bt_act) print "bt"
       else if (other_act) print "other"
       else if (usb_act) print "usb"
-      else if (usb_open) print "idle"
       else print "idle"
     }
   ' "$AF_FILE"
@@ -329,48 +362,49 @@ peq_stop() {
   rm -f "$RUN/peq.pid" "$RUN/peq.starttime"
 }
 
-# --- Транзакционное сохранение и восстановление системных настроек ---
+# --- Транзакционное сохранение и восстановление системных настроек (с таймаутом) ---
 read_setting_raw() {
-  RS_VAL="$("$SETTINGS_BIN" get "$1" "$2" 2>/dev/null || true)"
+  if ! RS_VAL="$(run_timeout 4 "$SETTINGS_BIN" get "$1" "$2" 2>/dev/null)"; then
+    return 1
+  fi
   if [ -z "$RS_VAL" ] || [ "$RS_VAL" = "null" ]; then
     echo "__UNSET__"
   else
     echo "$RS_VAL"
   fi
+  return 0
 }
 
 write_setting_exact() {
   if [ "$3" = "__UNSET__" ]; then
-    "$SETTINGS_BIN" delete "$1" "$2" >/dev/null 2>&1
+    run_timeout 4 "$SETTINGS_BIN" delete "$1" "$2" >/dev/null 2>&1
   else
-    "$SETTINGS_BIN" put "$1" "$2" "$3" >/dev/null 2>&1
+    run_timeout 4 "$SETTINGS_BIN" put "$1" "$2" "$3" >/dev/null 2>&1
   fi
 }
 
 begin_dac_settings_tx() {
   mkdir -p "$STATE"
-  # Новый снимок делается только если нет незавершённой транзакции
   if [ ! -f "$STATE/settings_tx.pending" ]; then
-    O_DIRAC="$(read_setting_raw system oplus_customize_dirac_sound_effect)"
-    O_GEQ="$(read_setting_raw system system_dolby_geq_state)"
-    O_HOLO="$(read_setting_raw secure holo_audio_switch)"
-    O_SAFE="$(read_setting_raw global audio_safe_volume_state)"
+    O_DIRAC="$(read_setting_raw system oplus_customize_dirac_sound_effect)" || { log_msg "ОШИБКА: не удалось прочитать dirac (транзакция отменена)"; return 1; }
+    O_GEQ="$(read_setting_raw system system_dolby_geq_state)" || { log_msg "ОШИБКА: не удалось прочитать dolby_geq (транзакция отменена)"; return 1; }
+    O_HOLO="$(read_setting_raw secure holo_audio_switch)" || { log_msg "ОШИБКА: не удалось прочитать holo (транзакция отменена)"; return 1; }
+    O_SAFE="$(read_setting_raw global audio_safe_volume_state)" || { log_msg "ОШИБКА: не удалось прочитать safe_vol (транзакция отменена)"; return 1; }
     {
       printf "ORIG_DIRAC='%s'\n" "$O_DIRAC"
       printf "ORIG_GEQ='%s'\n" "$O_GEQ"
       printf "ORIG_HOLO='%s'\n" "$O_HOLO"
       printf "ORIG_SAFE='%s'\n" "$O_SAFE"
     } > "$STATE/orig_settings.env.tmp" && mv "$STATE/orig_settings.env.tmp" "$STATE/orig_settings.env"
-    # Маркер транзакции ставится ДО изменения настроек
     atomic_write "$STATE/settings_tx.pending" "1"
     log_msg "Открыта транзакция настроек: dirac=$O_DIRAC geq=$O_GEQ holo=$O_HOLO safe_vol=$O_SAFE"
   fi
 
   TX_ERR=0
-  "$SETTINGS_BIN" put system oplus_customize_dirac_sound_effect 0 >/dev/null 2>&1 || TX_ERR=1
-  "$SETTINGS_BIN" put system system_dolby_geq_state 0 >/dev/null 2>&1 || TX_ERR=1
-  "$SETTINGS_BIN" put secure holo_audio_switch 0 >/dev/null 2>&1 || TX_ERR=1
-  "$SETTINGS_BIN" put global audio_safe_volume_state 2 >/dev/null 2>&1 || TX_ERR=1
+  run_timeout 4 "$SETTINGS_BIN" put system oplus_customize_dirac_sound_effect 0 >/dev/null 2>&1 || TX_ERR=1
+  run_timeout 4 "$SETTINGS_BIN" put system system_dolby_geq_state 0 >/dev/null 2>&1 || TX_ERR=1
+  run_timeout 4 "$SETTINGS_BIN" put secure holo_audio_switch 0 >/dev/null 2>&1 || TX_ERR=1
+  run_timeout 4 "$SETTINGS_BIN" put global audio_safe_volume_state 2 >/dev/null 2>&1 || TX_ERR=1
   if [ "$TX_ERR" -ne 0 ]; then
     log_msg "ПРЕДУПРЕЖДЕНИЕ: часть системных флагов Oplus/safe_vol не применилась"
   fi

@@ -4,6 +4,8 @@ on:
   push:
     branches: [ main, master ]
     tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
   workflow_dispatch:
 
 permissions:
@@ -39,11 +41,11 @@ jobs:
 
       - name: Проверка синтаксиса (sh -n) и ShellCheck
         run: |
-          for f in module/*.sh module/bin/s12audio tests/run_tests.sh; do
+          for f in module/*.sh module/bin/s12audio module/META-INF/com/google/android/update-binary tests/run_tests.sh; do
             echo "sh -n: $f"
             sh -n "$f"
           done
-          shellcheck -s sh -e SC1091 module/*.sh module/bin/s12audio tests/run_tests.sh
+          shellcheck -s sh -e SC1091 module/*.sh module/bin/s12audio module/META-INF/com/google/android/update-binary tests/run_tests.sh
 
       - name: Запуск автотестов XML, маршрутов, микшера и транзакций
         run: ./tests/run_tests.sh
@@ -70,6 +72,11 @@ jobs:
           echo "Тест clean.txt: $OUT_CLEAN"
           echo "$OUT_CLEAN" | grep -q "S12PEQ_VALID преамп=-2.00"
           echo "$OUT_CLEAN" | grep -q "автозапас=нет"
+
+          OUT_APO="$(java -cp "build/cls:${ANDROID_JAR}" S12Peq --validate-only tests/fixtures/peq_eqapo_native.txt)"
+          echo "Тест native EqAPO: $OUT_APO"
+          echo "$OUT_APO" | grep -q "S12PEQ_VALID преамп=-2.50"
+          echo "$OUT_APO" | grep -q "фильтров=3"
 
           OUT_CLAMP="$(java -cp "build/cls:${ANDROID_JAR}" S12Peq --validate-only tests/fixtures/peq_autoclamp.txt)"
           echo "Тест autoclamp: $OUT_CLAMP"
@@ -110,7 +117,6 @@ jobs:
 
           (cd dist && zip -r9 "../${ZIP_NAME}" .)
 
-          # Проверка обязательных файлов в итоговом архиве
           for req in module.prop skip_mount s12peq.dex common.sh customize.sh post-fs-data.sh service.sh action.sh uninstall.sh bin/s12audio presets/clean.txt META-INF/com/google/android/update-binary; do
             unzip -l "${ZIP_NAME}" | grep -q " ${req}$" || { echo "ОШИБКА: в ZIP отсутствует ${req}"; exit 1; }
           done
@@ -150,7 +156,7 @@ jobs:
           body: |
             ### OP15 Чистый USB-звук (S12 Ultra / DT01 PRO) — ${{ needs.build.outputs.version }}
 
-            Готовый модуль KernelSU, собранный и проверенный через GitHub Actions (`shellcheck`, XML/маршрутные/транзакционные тесты, валидация `S12Peq`, компиляция против официального `android.jar`).
+            Готовый модуль KernelSU, собранный и проверенный через GitHub Actions (`shellcheck`, XML edge-case / маршрутные / транзакционные тесты, валидация Equalizer APO в `S12Peq`, компиляция против официального `android.jar`).
 
             **Установка:**
             1. Скачайте `${{ needs.build.outputs.zip_name }}`.

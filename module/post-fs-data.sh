@@ -4,7 +4,10 @@ MODDIR="${0%/*}"
 
 mkdir -p "$STATE" "$RUN"
 rm -f "$RUN/overlays.ready"
-: > "$LOG"
+# Сохраняем прошлый журнал (включая причину Watchdog) перед новой загрузкой
+if [ -s "$LOG" ]; then
+  mv "$LOG" "${LOG}.prev" 2>/dev/null || true
+fi
 log_msg "=== Старт post-fs-data ($(get_mod_version)) ==="
 
 if [ -f "$STATE/watchdog_tripped" ]; then
@@ -30,7 +33,6 @@ if [ "$NEED_GEN" = "1" ]; then
   fi
 fi
 
-# Транзакционное монтирование: либо все 3 файла, либо ни одного
 MOUNT_ERR=0
 if bind_one "$SRC_FX" "$DST_FX"; then
   log_msg "Смонтирован $SRC_FX"

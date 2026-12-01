@@ -59,8 +59,12 @@ collect_live_state() {
   done
 
   AS_SVC="$(getprop init.svc.audioserver)"
-  AS_PID="$(pidof audioserver 2>/dev/null | run_awk '{print $1}')"
-  if grep -q "Output thread" "$AF_TMP"; then
+  AS_PIDS="$(pidof audioserver 2>/dev/null || true)"
+  # shellcheck disable=SC2086
+  set -- $AS_PIDS
+  AS_PID="${1:-?}"
+
+  if [ -s "$AF_TMP" ]; then
     AF_OK=1
     if grep -q "41f6c0f4-5d8f-11ec-bf63-0242ac130002" "$AF_TMP"; then
       AUDIOX_STATE="активен (не удалён)"
@@ -74,9 +78,9 @@ collect_live_state() {
     LIVE_ROUTE="unknown"
   fi
 
-  CARD_ID="$(run_awk '/DT01 PRO/{gsub(/\[|\]/,"",$1); print $1; exit}' /proc/asound/cards 2>/dev/null)"
+  CARD_ID="$(find_usb_card || true)"
   if [ -n "$CARD_ID" ]; then
-    DAC_LIVE="3302:3344 (подключён)"
+    DAC_LIVE="${TARGET_VID}:${TARGET_PID} (подключён)"
     ALSA_LIVE="card$CARD_ID"
     MIX_RAW="$(tinymix -D "$CARD_ID" "PCM Playback Volume" 2>/dev/null || true)"
     if verify_mixer_148 "$MIX_RAW"; then
@@ -148,7 +152,7 @@ print_status_table() {
   fi
   echo ""
   echo "--- Флаги Oplus DSP ---"
-  echo "  dirac=$(read_setting_raw system oplus_customize_dirac_sound_effect) | dolby_geq=$(read_setting_raw system system_dolby_geq_state) | holo=$(read_setting_raw secure holo_audio_switch) | safe_vol=$(read_setting_raw global audio_safe_volume_state)"
+  echo "  dirac=$(read_setting_raw system oplus_customize_dirac_sound_effect || echo '?') | dolby_geq=$(read_setting_raw system system_dolby_geq_state || echo '?') | holo=$(read_setting_raw secure holo_audio_switch || echo '?') | safe_vol=$(read_setting_raw global audio_safe_volume_state || echo '?')"
   echo ""
   echo "--- USB-поток в AudioFlinger ---"
   if [ -n "$USB_BLK" ]; then
@@ -289,8 +293,11 @@ case "$1" in
       sleep 1
       W=$((W + 1))
     done
-    peq_stop
-    restore_orig_settings || true
+    # Страховка только если демон не успел или не был запущен
+    if [ "$(cat "$RUN/peq.state" 2>/dev/null)" != "disabled" ]; then
+      peq_stop
+      restore_orig_settings || true
+    fi
     echo "Модуль ВЫКЛЮЧЕН, PEQ остановлен, настройки восстановлены. Отключите ЦАП и перезагрузите телефон."
     ;;
   enable)
@@ -303,6 +310,11 @@ case "$1" in
     else
       echo "Журнал пока пуст."
     fi
+    if [ -f "${LOG}.prev" ]; then
+      echo ""
+      echo "=== Предыдущая загрузка (${LOG}.prev) ==="
+      tail -n 30 "${LOG}.prev"
+    fi
     ;;
   *)
     echo "Использование: s12audio [команда]"
@@ -311,7 +323,7 @@ case "$1" in
     echo "  eq <профиль>    - переключить PEQ на лету (clean | custom | off)"
     echo "  rebuild         - пересобрать ODM-оверлеи после OTA"
     echo "  disable|enable  - отключить или включить модуль"
-    echo "  log             - показать журнал работы модуля"
+    echo "  log             - показать текущий и предыдущий журналы модуля"
     exit 1
     ;;
 esac

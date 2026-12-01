@@ -4,21 +4,24 @@ MODDIR="${0%/*}"
 
 mkdir -p "$STATE" "$RUN"
 
-TARGET_VID="3302"
-TARGET_PID="3344"
 CACHED_DAC=""
 DAC_PATH=""
 
+# Без зависимости от awk
 get_as_pid() {
-  pidof audioserver 2>/dev/null | run_awk '{print $1}'
+  PIDS="$(pidof audioserver 2>/dev/null || true)"
+  # shellcheck disable=SC2086
+  set -- $PIDS
+  [ -n "${1:-}" ] && printf '%s\n' "$1"
 }
 
 check_audioserver_health() {
   AS_ST="$(getprop init.svc.audioserver)"
   AS_P="$(get_as_pid || true)"
   [ "$AS_ST" = "running" ] && [ -n "$AS_P" ] || return 1
+  # Успешный непустой ответ dumpsys подтверждает живость Binder (не зависит от формата текста)
   run_timeout 5 /system/bin/dumpsys media.audio_flinger > "$RUN/.wd_af" 2>/dev/null || return 1
-  grep -q "Output thread" "$RUN/.wd_af"
+  [ -s "$RUN/.wd_af" ]
 }
 
 restore_usb_power() {
@@ -51,7 +54,6 @@ trigger_watchdog_rollback() {
   exit 1
 }
 
-# --- Поиск ЦАПа в основном процессе (без подоболочки — кэш сохраняется) ---
 find_dac_sysfs() {
   DAC_PATH=""
   if [ -n "$CACHED_DAC" ] \
@@ -72,28 +74,16 @@ find_dac_sysfs() {
   return 1
 }
 
-find_usb_card() {
-  for c in /proc/asound/card*; do
-    [ -f "$c/usbmixer" ] || continue
-    if grep -qi "0x${TARGET_VID}${TARGET_PID}" "$c/usbmixer" 2>/dev/null; then
-      echo "${c##*card}"
-      return 0
-    fi
-  done
-  return 1
-}
-
+# Возвращает 2 при реальном сбое Binder/таймауте dumpsys, 0 при успешном ответе (даже если формат=unknown)
 detect_audio_route() {
-  if ! run_timeout 4 /system/bin/dumpsys media.audio_flinger > "$RUN/.route_af" 2>/dev/null; then
-    return 1
+  if ! run_timeout 4 /system/bin/dumpsys media.audio_flinger > "$RUN/.route_af" 2>/dev/null || [ ! -s "$RUN/.route_af" ]; then
+    return 2
   fi
-  ROUTE_OUT="$(detect_audio_route_from_file "$RUN/.route_af")" || return 1
-  [ "$ROUTE_OUT" != "unknown" ] || return 1
+  ROUTE_OUT="$(detect_audio_route_from_file "$RUN/.route_af" 2>/dev/null || echo "unknown")"
   printf '%s\n' "$ROUTE_OUT"
   return 0
 }
 
-# --- Ограниченное ожидание загрузки + ранняя защита audioserver ---
 BOOT_WAIT=0
 while [ "$(getprop sys.boot_completed)" != "1" ]; do
   if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
@@ -117,13 +107,11 @@ if [ -d /data/adb/ksu/bin ]; then
   ln -sf "$MODDIR/bin/s12audio" /data/adb/ksu/bin/s12audio 2>/dev/null || true
 fi
 
-# Восстанавливаем незавершённую транзакцию настроек после внезапной перезагрузки без ЦАПа
 if [ -f "$STATE/settings_tx.pending" ] && ! find_dac_sysfs; then
   log_msg "Обнаружена незавершённая транзакция настроек с прошлого запуска — восстанавливаю"
   restore_orig_settings || true
 fi
 
-# Если ODM-оверлеи не были смонтированы (например, откат после OTA), сервис не вмешивается в сток
 if [ ! -f "$RUN/overlays.ready" ]; then
   log_msg "ОСТАНОВКА: отсутствует overlays.ready ($(cat "$RUN/overlays.state" 2>/dev/null || echo none)). Профиль USB и PEQ не активированы."
   atomic_write "$RUN/peq.state" "blocked_no_overlays"
@@ -141,7 +129,6 @@ CRASH_WIN_START="$(get_uptime_sec)"
 BINDER_FAILS=0
 log_msg "Watchdog ОК: audioserver активен (pid=$LAST_AS_PID)"
 
-# --- Инициализация USB-профиля с повторным ожиданием ALSA-карты ---
 apply_dac_profile() {
   DEV_PATH="$1"
   log_msg "Подключён DT01 PRO ($DEV_PATH). Применяю USB-профиль."
@@ -181,7 +168,6 @@ apply_dac_profile() {
   fi
 }
 
-# --- Единый владелец жизненного цикла S12Peq (монотонный backoff) ---
 PEQ_FAILS=0
 PEQ_NEXT_TRY=0
 PEQ_STARTED_AT=0
@@ -234,8 +220,13 @@ start_peq_owned() {
       ;;
   esac
 
-  if [ ! -f "$PFILE" ] || [ ! -f "$MODDIR/s12peq.dex" ]; then
-    log_msg "ОШИБКА: отсутствует пресет ($PFILE) или DEX ($MODDIR/s12peq.dex)"
+  if [ ! -f "$MODDIR/s12peq.dex" ]; then
+    log_msg "ОШИБКА: отсутствует $MODDIR/s12peq.dex"
+    set_peq_state "failed_dex"
+    return 1
+  fi
+  if [ ! -f "$PFILE" ]; then
+    log_msg "ОШИБКА: отсутствует файл пресета $PFILE"
     set_peq_state "failed_preset"
     return 1
   fi
@@ -274,7 +265,6 @@ start_peq_owned() {
   done
 
   if [ "$READY" -eq 1 ] && peq_is_running; then
-    # Счётчик ошибок сбросится только после 30с стабильной работы
     PEQ_STARTED_AT="$(get_uptime_sec)"
     atomic_write "$RUN/peq.active_profile" "$PROF"
     set_peq_state "running"
@@ -288,7 +278,6 @@ start_peq_owned() {
   return 1
 }
 
-# --- Основной цикл ---
 DAC_ACTIVE=-1
 TICK=0
 IDLE_TICKS=0
@@ -299,7 +288,6 @@ atomic_write "$RUN/mixer.state" "disconnected"
 set_peq_state "stopped"
 
 while true; do
-  # 1. Мгновенная реакция на disable / remove / watchdog
   if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ] || [ -f "$STATE/watchdog_tripped" ]; then
     log_msg "Обнаружено отключение/удаление модуля. Останавливаю PEQ и возвращаю настройки."
     peq_stop
@@ -310,7 +298,6 @@ while true; do
     exit 0
   fi
 
-  # 2. Контроль PID audioserver
   CUR_AS_PID="$(get_as_pid || true)"
   if [ -z "$CUR_AS_PID" ]; then
     sleep 3
@@ -336,7 +323,6 @@ while true; do
     fi
   fi
 
-  # 3. Мониторинг ЦАПа DT01 PRO и маршрута
   if find_dac_sysfs; then
     IDLE_TICKS=0
     if [ "$DAC_ACTIVE" -ne 1 ]; then
@@ -355,14 +341,13 @@ while true; do
       TICK=0
     fi
 
-    # Проверка маршрута и отзывчивости Binder раз в 4с (и сразу при подключении/смене профиля)
     if [ "$((TICK % 2))" -eq 0 ]; then
       if NEW_ROUTE="$(detect_audio_route)"; then
         BINDER_FAILS=0
       else
         NEW_ROUTE="unknown"
         BINDER_FAILS=$((BINDER_FAILS + 1))
-        log_msg "ПРЕДУПРЕЖДЕНИЕ: сбой опроса AudioFlinger (#$BINDER_FAILS/3)"
+        log_msg "ПРЕДУПРЕЖДЕНИЕ: сбой опроса AudioFlinger Binder (#$BINDER_FAILS/3)"
         if [ "$BINDER_FAILS" -ge 3 ]; then
           trigger_watchdog_rollback "AudioFlinger (Binder) не отвечает 3 раза подряд"
         fi
@@ -399,7 +384,7 @@ while true; do
           fi
         fi
       else
-        if [ "$PEQ_STATE" != "failed" ] && [ "$PEQ_STATE" != "failed_preset" ]; then
+        if [ "$PEQ_STATE" != "failed" ] && [ "$PEQ_STATE" != "failed_preset" ] && [ "$PEQ_STATE" != "failed_dex" ]; then
           NOW_UP="$(get_uptime_sec)"
           if [ "$NOW_UP" -ge "$PEQ_NEXT_TRY" ]; then
             start_peq_owned || true
@@ -431,11 +416,9 @@ while true; do
     if [ -f "$RUN/reload.req" ]; then
       rm -f "$RUN/reload.req"
     fi
-    # Повтор закрытия транзакции, если ранее settings вернул ошибку
     if [ -f "$STATE/settings_tx.pending" ]; then
       restore_orig_settings || true
     fi
-    # Раз в ~30с проверяем Binder на зависание audioserver даже без ЦАПа
     IDLE_TICKS=$((IDLE_TICKS + 1))
     if [ "$((IDLE_TICKS % 5))" -eq 0 ]; then
       if check_audioserver_health; then

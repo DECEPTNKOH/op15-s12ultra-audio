@@ -31,13 +31,38 @@ assert "48000 96000" in pol, "96 кГц не добавлены в deep_buffer_o
 assert "INT_24_BIT" in pol, "24 бит не добавлены на USB"
 assert "spatializer" not in pol, "spatializer не удалён с USB"
 
-vol = ET.tostring(ET.parse(f"{base}/default_volume_tables.xml").getroot(), encoding="unicode")
-assert "80,0" in vol and "80,-150" not in vol, "USB кривая 0.0 дБ не применилась"
-assert "DEFAULT_MEDIA_VOLUME_CURVE_SPEAKER" in vol, "Кривая динамика повреждена"
+vol_root = ET.parse(f"{base}/default_volume_tables.xml").getroot()
+usb_ref = vol_root.find(".//reference[@name='DEFAULT_MEDIA_VOLUME_CURVE_USB_HEADSET']")
+assert usb_ref is not None, "USB reference не найден"
+pts = [p.text for p in usb_ref.findall("point")]
+assert "80,0" in pts and "80,-150" not in pts, "USB кривая 0.0 дБ не применилась"
+assert vol_root.find(".//reference[@name='DEFAULT_MEDIA_VOLUME_CURVE_SPEAKER']") is not None, "Кривая динамика повреждена"
 print("[ОК] Все 3 XML валидны по ElementTree")
 PY
 
-echo "=== 2. Негативный тест повреждённого XML (должен отклоняться) ==="
+echo "=== 2. Edge-case тест XML (однострочный комментарий, дубли INT_16_BIT, без spatializer) ==="
+STATE="$WORK/state_edge" \
+PATCH_DIR="$WORK/patched_edge" \
+LOG="$WORK/test_edge.log" \
+SRC_FX="$ROOT/tests/fixtures/audio_effects_config.xml" \
+SRC_POL="$ROOT/tests/fixtures/edge_audio_module_config.xml" \
+SRC_VOL="$ROOT/tests/fixtures/default_volume_tables.xml" \
+DST_FX="$WORK/patched_edge/audio_effects_config.xml" \
+DST_POL="$WORK/patched_edge/audio_module_config_primary.xml" \
+DST_VOL="$WORK/patched_edge/default_volume_tables.xml" \
+sh -c ". '$ROOT/module/common.sh' && generate_overlays"
+
+python3 - "$WORK/patched_edge/audio_module_config_primary.xml" <<'PY'
+import sys, xml.etree.ElementTree as ET
+root = ET.parse(sys.argv[1]).getroot()
+spk = root.find(".//devicePort[@tagName='speaker']")
+usb = root.find(".//devicePort[@tagName='usb_headset']")
+assert len(spk.findall("profile")) == 1, "Комментарий повредил speaker!"
+assert len(usb.findall("profile")) == 2, f"Ожидалось ровно 2 профиля (16+24 бит) без дублей, получено {len(usb.findall('profile'))}"
+print("[ОК] Однострочный комментарий, дубли INT_16_BIT и отсутствие spatializer обработаны чисто")
+PY
+
+echo "=== 3. Негативный тест повреждённого XML (должен отклоняться) ==="
 if STATE="$WORK/state_bad" \
    PATCH_DIR="$WORK/patched_bad" \
    LOG="$WORK/test_bad.log" \
@@ -53,7 +78,7 @@ if STATE="$WORK/state_bad" \
 fi
 echo "[ОК] Повреждённый XML корректно отклонён"
 
-echo "=== 3. Тест парсера маршрутов AudioFlinger (6 сценариев) ==="
+echo "=== 4. Тест парсера маршрутов AudioFlinger (6 сценариев) ==="
 check_route() {
   FIX="$1"
   EXP="$2"
@@ -72,7 +97,7 @@ check_route "$ROOT/tests/fixtures/af_route_mixed.txt" "mixed"
 check_route "$ROOT/tests/fixtures/af_route_idle.txt" "idle"
 check_route "$ROOT/tests/fixtures/af_route_empty.txt" "unknown"
 
-echo "=== 4. Тест проверки обоих каналов микшера ==="
+echo "=== 5. Тест проверки обоих каналов микшера ==="
 sh -c ". '$ROOT/module/common.sh' && verify_mixer_148 'PCM Playback Volume: 148, 148 (range 0->148)'"
 if sh -c ". '$ROOT/module/common.sh' && verify_mixer_148 'PCM Playback Volume: 148, 120 (range 0->148)'"; then
   echo "[ОШИБКА] Разбаланс каналов 148/120 ошибочно принят!"
@@ -80,7 +105,7 @@ if sh -c ". '$ROOT/module/common.sh' && verify_mixer_148 'PCM Playback Volume: 1
 fi
 echo "[ОК] Проверка микшера 148/148 работает точно"
 
-echo "=== 5. Тест транзакции сохранения и восстановления настроек ==="
+echo "=== 6. Тест транзакции сохранения и восстановления настроек ==="
 MOCK_DB="$WORK/mock/settings.db"
 MOCK_BIN="$WORK/mock/settings"
 cat <<'MEOF' > "$MOCK_DB"
