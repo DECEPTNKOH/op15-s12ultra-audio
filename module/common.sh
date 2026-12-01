@@ -8,7 +8,7 @@ export PATH="/data/adb/ksu/bin:/system/bin:/vendor/bin:/odm/bin:$PATH"
 : "${PATCH_DIR:=$STATE/patched}"
 : "${LOG:=$STATE/module.log}"
 : "${SETTINGS_BIN:=/system/bin/settings}"
-: "${PATCHER_VER:=3.3}"
+: "${PATCHER_VER:=3.3.1}"
 : "${TARGET_VID:=3302}"
 : "${TARGET_PID:=3344}"
 
@@ -235,7 +235,7 @@ generate_overlays() {
      || [ "$UV_HIT" -ne 1 ] 2>/dev/null \
      || [ -z "$SRC_REFS" ] || [ "$SRC_REFS" != "$DST_REFS" ] \
      || [ "$HAS_80_0" -ne 1 ] 2>/dev/null \
-     || ! grep -q "</volumeTables>" "${DST_VOL}.tmp"; then
+     || ! grep -Eq "</(volumeTables|volumes)>" "${DST_VOL}.tmp"; then
     rm -f "${DST_FX}.tmp" "${DST_POL}.tmp" "${DST_VOL}.tmp"
     log_msg "ОШИБКА: валидация $DST_VOL провалена (uv=$UV_HIT refs=$SRC_REFS/$DST_REFS has80=$HAS_80_0)"
     return 1
