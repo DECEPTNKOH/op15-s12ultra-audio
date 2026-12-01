@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<modules>
+    <module name="primary" halVersion="3.0">
+        <mixPorts>
+            <mixPort name="deep_buffer_out" role="source" flags="AUDIO_OUTPUT_FLAG_DEEP_BUFFER">
+                <profile samplingRates="48000" channelLayouts="LAYOUT_STEREO" formatType="PCM" pcmType="INT_24_BIT" />
+            </mixPort>
+        </mixPorts>
+        <devicePorts>
+            <devicePort tagName="usb_device_out" type="AUDIO_DEVICE_OUT_USB_DEVICE" role="sink">
+                <profile samplingRates="48000" channelLayouts="LAYOUT_STEREO" formatType="PCM" pcmType="INT_16_BIT" />
+            </devicePort>
+            <devicePort tagName="usb_headset" type="AUDIO_DEVICE_OUT_USB_HEADSET" role="sink">
+                <profile samplingRates="48000" channelLayouts="LAYOUT_STEREO" formatType="PCM" pcmType="INT_16_BIT" />
+            </devicePort>
+        </devicePorts>
+        <routes>
+            <route type="mix" sink="usb_device_out" sources="deep_buffer_out,spatializer" />
+            <route type="mix" sink="usb_headset" sources="deep_buffer_out,spatializer" />
+        </routes>
+    </module>
+</modules>

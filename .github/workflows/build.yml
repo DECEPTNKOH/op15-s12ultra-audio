@@ -1,4 +1,4 @@
-name: Сборка KernelSU-модуля
+name: Сборка и проверка KernelSU-модуля
 
 on:
   push:
@@ -7,16 +7,29 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
-    name: Компиляция DEX и упаковка ZIP
+    name: Линтинг, тесты XML, компиляция DEX и упаковка ZIP
     runs-on: ubuntu-latest
+    outputs:
+      zip_name: ${{ steps.pack.outputs.zip_name }}
+      version: ${{ steps.pack.outputs.version }}
 
     steps:
       - name: Клонирование репозитория
         uses: actions/checkout@v4
+
+      - name: Проверка совпадения тега и module.prop
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          PROP_VER="$(grep '^version=' module/module.prop | cut -d= -f2)"
+          if [ "${GITHUB_REF_NAME}" != "${PROP_VER}" ]; then
+            echo "ОШИБКА: тег '${GITHUB_REF_NAME}' не совпадает с version='${PROP_VER}' в module/module.prop"
+            exit 1
+          fi
+          echo "Версия тега подтверждена: ${PROP_VER}"
 
       - name: Настройка JDK 17
         uses: actions/setup-java@v4
@@ -24,37 +37,74 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Проверка синтаксиса shell-скриптов
+      - name: Проверка синтаксиса (sh -n) и ShellCheck
         run: |
           for f in module/*.sh module/bin/s12audio; do
-            echo "Проверка: $f"
+            echo "sh -n: $f"
             sh -n "$f"
           done
+          shellcheck -s sh -e SC1091 module/*.sh module/bin/s12audio
 
-      - name: Компиляция S12Peq.java -> s12peq.dex
+      - name: Автотест генерации и валидности XML-оверлеев
         run: |
-          mkdir -p build/cls build/dex
-          javac -source 8 -target 8 -Xlint:-options -d build/cls \
-            java/stubs/android/media/audiofx/AudioEffect.java \
-            java/stubs/android/media/audiofx/DynamicsProcessing.java \
-            java/src/S12Peq.java
+          mkdir -p build/xml_test/state
+          STATE="$(pwd)/build/xml_test/state" \
+          PATCH_DIR="$(pwd)/build/xml_test/patched" \
+          LOG="$(pwd)/build/xml_test/test.log" \
+          SRC_FX="$(pwd)/tests/fixtures/audio_effects_config.xml" \
+          SRC_POL="$(pwd)/tests/fixtures/audio_module_config_primary.xml" \
+          SRC_VOL="$(pwd)/tests/fixtures/default_volume_tables.xml" \
+          DST_FX="$(pwd)/build/xml_test/patched/audio_effects_config.xml" \
+          DST_POL="$(pwd)/build/xml_test/patched/audio_module_config_primary.xml" \
+          DST_VOL="$(pwd)/build/xml_test/patched/default_volume_tables.xml" \
+          sh -c '. ./module/common.sh && generate_overlays'
 
-          D8_BIN="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name d8 -type f | sort -V | tail -n 1)"
-          if [ -z "$D8_BIN" ]; then
-            echo "ОШИБКА: утилита d8 не найдена в Android SDK"
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          base = "build/xml_test/patched"
+
+          fx = ET.parse(f"{base}/audio_effects_config.xml").getroot()
+          fx_str = ET.tostring(fx, encoding="unicode")
+          assert "oplusaudiox" not in fx_str and "oplus_audiox_sw" not in fx_str, "AudioX не удалён"
+          assert "dynamics_processing" in fx_str, "DynamicsProcessing потерян"
+
+          pol = ET.parse(f"{base}/audio_module_config_primary.xml").getroot()
+          pol_str = ET.tostring(pol, encoding="unicode")
+          assert "48000 96000" in pol_str, "96 кГц не добавлены в deep_buffer_out"
+          assert "INT_24_BIT" in pol_str, "24 бит не добавлены на USB"
+          assert "spatializer" not in pol_str, "spatializer не удалён с USB"
+
+          vol = ET.parse(f"{base}/default_volume_tables.xml").getroot()
+          vol_str = ET.tostring(vol, encoding="unicode")
+          assert "80,0" in vol_str and "80,-150" not in vol_str, "USB кривая 0.0 дБ не применилась"
+          assert "DEFAULT_MEDIA_VOLUME_CURVE_SPEAKER" in vol_str, "Кривая динамика повреждена"
+          print("XML-тесты пройдены: все 3 файла корректны по парсеру ElementTree")
+          PY
+
+      - name: Компиляция S12Peq.java -> s12peq.dex против официального android.jar
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          ANDROID_JAR="$(find "$SDK/platforms" -name android.jar -type f | sort -V | tail -n 1)"
+          D8_BIN="$(find "$SDK/build-tools" -name d8 -type f | sort -V | tail -n 1)"
+
+          if [ -z "$ANDROID_JAR" ] || [ -z "$D8_BIN" ]; then
+            echo "ОШИБКА: android.jar или d8 не найдены в $SDK"
             exit 1
           fi
-          echo "Используется d8: $D8_BIN"
-          "$D8_BIN" --min-api 28 --output build/dex build/cls/S12Peq.class
+          echo "SDK android.jar: $ANDROID_JAR"
+          echo "SDK d8:          $D8_BIN"
+
+          mkdir -p build/cls build/dex
+          javac -source 8 -target 8 -Xlint:all,-options -classpath "$ANDROID_JAR" \
+            -d build/cls java/src/S12Peq.java
+
+          "$D8_BIN" --min-api 28 --lib "$ANDROID_JAR" --output build/dex build/cls/*.class
           ls -lh build/dex/classes.dex
 
       - name: Упаковка прошиваемого архива KernelSU
         id: pack
         run: |
           VERSION="$(grep '^version=' module/module.prop | cut -d= -f2)"
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            VERSION="${GITHUB_REF_NAME}"
-          fi
           ZIP_NAME="op15_s12ultra_dt01pro_${VERSION}.zip"
 
           mkdir -p dist
@@ -86,21 +136,34 @@ jobs:
             ${{ steps.pack.outputs.zip_name }}
             ${{ steps.pack.outputs.zip_name }}.sha256
 
-      - name: Публикация GitHub Release (по тегу v*)
-        if: startsWith(github.ref, 'refs/tags/v')
+  release:
+    name: Публикация GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Загрузка собранных артефактов
+        uses: actions/download-artifact@v4
+        with:
+          name: op15-s12ultra-audio-${{ needs.build.outputs.version }}
+
+      - name: Создание релиза ${{ needs.build.outputs.version }}
         uses: softprops/action-gh-release@v2
         with:
-          name: "Релиз ${{ steps.pack.outputs.version }}"
+          name: "Релиз ${{ needs.build.outputs.version }}"
           body: |
-            ### OP15 Чистый USB-звук (S12 Ultra / DT01 PRO) — ${{ steps.pack.outputs.version }}
+            ### OP15 Чистый USB-звук (S12 Ultra / DT01 PRO) — ${{ needs.build.outputs.version }}
 
-            Готовый модуль KernelSU, собранный автоматически через GitHub Actions.
+            Готовый модуль KernelSU, собранный и проверенный через GitHub Actions (`shellcheck`, XML-валидация, компиляция против официального `android.jar`).
 
             **Установка:**
-            1. Скачайте `${{ steps.pack.outputs.zip_name }}`.
+            1. Скачайте `${{ needs.build.outputs.zip_name }}`.
             2. Установите архив в **KernelSU Manager**.
             3. **Отключите ЦАП DT01 PRO** перед перезагрузкой телефона.
             4. После загрузки подключите ЦАП и проверьте тракт командой `s12audio verify`.
           files: |
-            ${{ steps.pack.outputs.zip_name }}
-            ${{ steps.pack.outputs.zip_name }}.sha256
+            ${{ needs.build.outputs.zip_name }}
+            ${{ needs.build.outputs.zip_name }}.sha256

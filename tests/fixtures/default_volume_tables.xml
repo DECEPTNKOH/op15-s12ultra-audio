@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<volumeTables>
+    <reference name="DEFAULT_MEDIA_VOLUME_CURVE_SPEAKER">
+        <point>1,-5800</point>
+        <point>80,0</point>
+    </reference>
+    <reference name="DEFAULT_MEDIA_VOLUME_CURVE_USB_HEADSET">
+        <point>1,-7000</point>
+        <point>40,-2400</point>
+        <point>80,-150</point>
+    </reference>
+</volumeTables>

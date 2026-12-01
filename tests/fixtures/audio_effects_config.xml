@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<audio_effects_conf version="2.0" xmlns="http://schemas.android.com/audio/audio_effects_conf/v2_0">
+    <libraries>
+        <library name="dynamics_processing" path="libdynamicsprocessingaidl.so"/>
+        <library name="oplus_audiox_sw" path="libOplusAudioxAidl.so"/>
+    </libraries>
+    <effects>
+        <effect name="dynamics_processing" library="dynamics_processing" uuid="e0e6539b-1781-7261-676f-6d7573696340"/>
+        <effect name="oplusaudiox" library="oplus_audiox_sw" uuid="41f6c0f4-5d8f-11ec-bf63-0242ac130002"/>
+    </effects>
+</audio_effects_conf>
