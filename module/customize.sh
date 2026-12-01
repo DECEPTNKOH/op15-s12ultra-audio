@@ -33,7 +33,12 @@ for f in "$REQ_FX" "$REQ_POL" "$REQ_VOL"; do
   fi
 done
 
-if ! grep -Eq 'oplus_audiox_sw|oplusaudiox' "$REQ_FX"; then
+if grep -Fq " $REQ_FX " /proc/mounts 2>/dev/null; then
+  ui_print "- Обнаружен активный оверлей audio_effects_config.xml (обновление поверх модуля)"
+  if ! grep -q '</audio_effects_conf>' "$REQ_FX"; then
+    abort "! Ошибка: смонтированный $REQ_FX повреждён"
+  fi
+elif ! grep -Eq 'oplus_audiox_sw|oplusaudiox' "$REQ_FX"; then
   abort "! Ошибка: в $REQ_FX не найдена секция Oplus AudioX — структура прошивки отличается"
 fi
 if ! grep -q 'name="deep_buffer_out"' "$REQ_POL" || ! grep -q 'tagName="usb_headset"' "$REQ_POL"; then
