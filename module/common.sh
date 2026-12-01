@@ -200,6 +200,7 @@ bind_one() {
   [ -f "$B_SRC" ] && [ -f "$B_DST" ] || return 1
   chmod 0644 "$B_DST"
   chown 0:0 "$B_DST"
+  # shellcheck disable=SC2012
   B_CTX="$(ls -Z "$B_SRC" 2>/dev/null | run_awk '{print $1}')"
   if [ -n "$B_CTX" ]; then
     chcon "$B_CTX" "$B_DST" 2>/dev/null || chcon --reference="$B_SRC" "$B_DST" 2>/dev/null || true
