@@ -78,7 +78,8 @@ chmod 0644 \
   "$MODPATH/presets/clean.txt"
 
 if [ -d /data/adb/ksu/bin ]; then
-  ln -sf /data/adb/modules/op15_s12ultra_dt01pro/bin/s12audio /data/adb/ksu/bin/s12audio"
+  ln -sf /data/adb/modules/op15_s12ultra_dt01pro/bin/s12audio /data/adb/ksu/bin/s12audio
+  ui_print "- Утилита s12audio подключена в /data/adb/ksu/bin/s12audio"
 fi
 
 TERMUX_DIR="/data/data/com.termux/files/usr/bin"
