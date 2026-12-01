@@ -237,18 +237,20 @@ start_peq_owned() {
     /system/bin/app_process64 /system/bin S12Peq "$PFILE" 0 </dev/null >"$RUN/peq.log" 2>&1 &
   NEW_PID=$!
   NEW_ST="$(get_proc_starttime "$NEW_PID" || true)"
-  atomic_write "$RUN/peq.pid" "$NEW_PID"
-  atomic_write "$RUN/peq.starttime" "${NEW_ST:-0}"
+  if [ -n "$NEW_ST" ]; then
+    atomic_write "$RUN/peq.pid" "$NEW_PID"
+    atomic_write "$RUN/peq.starttime" "$NEW_ST"
+  fi
 
   READY=0
   TRY_W=0
-  while [ "$TRY_W" -lt 3 ]; do
+  while [ "$TRY_W" -lt 8 ]; do
     if ! kill -0 "$NEW_PID" 2>/dev/null; then
       EXIT_RC=0
       wait "$NEW_PID" 2>/dev/null || EXIT_RC=$?
       rm -f "$RUN/peq.pid" "$RUN/peq.starttime"
-      ERR_LINE="$(head -n 1 "$RUN/peq.log" 2>/dev/null || true)"
-      log_msg "PEQ завершился при старте (код=$EXIT_RC): $ERR_LINE"
+      ERR_MSG="$(tr '\n' ' ' < "$RUN/peq.log" 2>/dev/null | cut -c1-350)"
+      log_msg "PEQ завершился при старте (код=$EXIT_RC): ${ERR_MSG:-пустой лог}"
       if [ "$EXIT_RC" -eq 3 ]; then
         set_peq_state "failed_preset"
       else
@@ -264,6 +266,14 @@ start_peq_owned() {
     TRY_W=$((TRY_W + 1))
   done
 
+  if [ "$READY" -eq 1 ] && [ ! -f "$RUN/peq.starttime" ]; then
+    NEW_ST="$(get_proc_starttime "$NEW_PID" || true)"
+    if [ -n "$NEW_ST" ]; then
+      atomic_write "$RUN/peq.pid" "$NEW_PID"
+      atomic_write "$RUN/peq.starttime" "$NEW_ST"
+    fi
+  fi
+
   if [ "$READY" -eq 1 ] && peq_is_running; then
     PEQ_STARTED_AT="$(get_uptime_sec)"
     atomic_write "$RUN/peq.active_profile" "$PROF"
@@ -272,7 +282,8 @@ start_peq_owned() {
     return 0
   fi
 
-  log_msg "ОШИБКА: таймаут подтверждения запуска S12Peq (лог: $(head -n 1 "$RUN/peq.log" 2>/dev/null))"
+  ERR_MSG="$(tr '\n' ' ' < "$RUN/peq.log" 2>/dev/null | cut -c1-350)"
+  log_msg "ОШИБКА: таймаут ожидания S12PEQ_OK (8с). Лог: ${ERR_MSG:-пустой}"
   peq_stop
   schedule_peq_backoff
   return 1

@@ -157,3 +157,24 @@ MOCK_SETTINGS_DB="$MOCK_DB" STATE="$WORK/tx_state" LOG="$WORK/tx.log" SETTINGS_B
   [ \"\$(read_setting_raw global audio_safe_volume_state)\" = '3' ]
 "
 echo "[ОК] Транзакция настроек сохраняет, восстанавливает (включая __UNSET__) и очищает маркер"
+
+echo "=== 7. Тест формата громкости ColorOS 17 (<volumes>) ==="
+STATE="$WORK/state_cos17" \
+PATCH_DIR="$WORK/patched_cos17" \
+LOG="$WORK/test_cos17.log" \
+SRC_FX="$ROOT/tests/fixtures/audio_effects_config.xml" \
+SRC_POL="$ROOT/tests/fixtures/audio_module_config_primary.xml" \
+SRC_VOL="$ROOT/tests/fixtures/coloros17_volume_tables.xml" \
+DST_FX="$WORK/patched_cos17/audio_effects_config.xml" \
+DST_POL="$WORK/patched_cos17/audio_module_config_primary.xml" \
+DST_VOL="$WORK/patched_cos17/default_volume_tables.xml" \
+sh -c ". '$ROOT/module/common.sh' && generate_overlays"
+
+python3 - "$WORK/patched_cos17/default_volume_tables.xml" <<'PY'
+import sys, xml.etree.ElementTree as ET
+root = ET.parse(sys.argv[1]).getroot()
+assert root.tag == "volumes", f"Ожидался корневой тег <volumes>, получен {root.tag}"
+usb_ref = root.find(".//reference[@name='DEFAULT_MEDIA_VOLUME_CURVE_USB_HEADSET']")
+assert "80,0" in [p.text for p in usb_ref.findall("point")]
+print("[ОК] Формат ColorOS 17 (<volumes>) валиден и пропатчен")
+PY

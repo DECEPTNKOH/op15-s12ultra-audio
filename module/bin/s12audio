@@ -1,5 +1,8 @@
 #!/system/bin/sh
-. /data/adb/modules/op15_s12ultra_dt01pro/common.sh
+SCRIPT_PATH="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+MODDIR="$(dirname "$(dirname "$SCRIPT_PATH")")"
+# shellcheck disable=SC1090
+. "$MODDIR/common.sh"
 
 mkdir -p "$RUN"
 AF_TMP="$RUN/.cli_af_dump"
@@ -39,6 +42,7 @@ collect_live_state() {
   fi
 
   MOD_VER="$(get_mod_version)"
+  MOD_CODE="$(get_mod_version_code)"
   if [ -f "$MODDIR/disable" ]; then
     MOD_STATE="выключен"
   else
@@ -133,9 +137,10 @@ collect_live_state() {
 }
 
 print_status_table() {
-  echo "=== OP15 Чистый USB-звук (S12 Ultra / DT01 PRO) — $MOD_VER ==="
+  echo "=== OP15 Чистый USB-звук (S12 Ultra / DT01 PRO) — $MOD_VER (code $MOD_CODE) ==="
   printf "%-16s : %s\n" "Модуль" "$MOD_STATE"
-  printf "%-16s : %s/3 смонтировано (overlays.ready=%s)\n" "Оверлеи ODM" "$M_CNT" "$(cat "$RUN/overlays.ready" 2>/dev/null || echo 0)"
+  SIG_VER="$(grep '^PATCHER_VER=' "$STATE/build.sig" 2>/dev/null | cut -d= -f2 || true)"
+  printf "%-16s : %s/3 смонтировано (ready=%s, state=%s, build.sig=%s)\n" "Оверлеи ODM" "$M_CNT" "$(cat "$RUN/overlays.ready" 2>/dev/null || echo 0)" "$(cat "$RUN/overlays.state" 2>/dev/null || echo none)" "${SIG_VER:-нет}"
   printf "%-16s : %s\n" "Watchdog" "$WD_STATE"
   printf "%-16s : %s (pid=%s)\n" "audioserver" "${AS_SVC:-?}" "${AS_PID:-?}"
   printf "%-16s : %s\n" "Oplus AudioX" "$AUDIOX_STATE"
@@ -147,6 +152,8 @@ print_status_table() {
   printf "%-16s : %s (профиль: %s)\n" "Статус PEQ" "$PEQ_LIVE" "$EQ_PROF"
   printf "%-16s : %s | Преамп: %s\n" "Контроль PEQ" "$PEQ_CTRL" "${PEQ_PREAMP:-—}"
   printf "%-16s : %s\n" "Настройки Oplus" "$SET_LIVE"
+  LAST_ERR="$(grep -E "ОШИБКА:|ОТКАТ:|WATCHDOG" "$LOG" 2>/dev/null | tail -n 1 || true)"
+  [ -n "$LAST_ERR" ] && printf "%-16s : %s\n" "Последний сбой" "$LAST_ERR"
   if [ -s "$RUN/peq.log" ] && [ "$PEQ_ST" != "off" ] && [ "$PEQ_ST" != "stopped" ]; then
     echo "  PEQ лог: $(head -n 1 "$RUN/peq.log")"
   fi
@@ -203,6 +210,9 @@ case "$1" in
     if [ -n "$CARD_ID" ]; then
       if [ "$MIX_LIVE" = "148/148 (0.0 дБ)" ]; then
         echo "[ОК] Аппаратный микшер card$CARD_ID подтверждён на 148/148"
+        if [ "$(getprop audio.safemedia.bypass)" = "true" ]; then
+          echo "[ИНФО] Активны полная шкала 0.0 дБ (148/148) и bypass лимита громкости"
+        fi
       else
         echo "[ПРЕДУПРЕЖДЕНИЕ] Микшер card$CARD_ID: $MIX_LIVE"
       fi
@@ -281,6 +291,10 @@ case "$1" in
         ;;
     esac
     ;;
+  test-overlays)
+    test_overlays_dry_run
+    exit $?
+    ;;
   rebuild)
     rm -rf "$STATE/patched" "$STATE/build.sig" "$STATE/stock.sha256"
     echo "Кэш ODM-оверлеев очищен. Отключите ЦАП и перезагрузите телефон."
@@ -321,6 +335,7 @@ case "$1" in
     echo "  status          - компактный статус всех подтверждённых параметров"
     echo "  verify          - полная диагностика модуля (код возврата 0/1)"
     echo "  eq <профиль>    - переключить PEQ на лету (clean | custom | off)"
+    echo "  test-overlays   - dry-run проверка генерации оверлеев без монтирования"
     echo "  rebuild         - пересобрать ODM-оверлеи после OTA"
     echo "  disable|enable  - отключить или включить модуль"
     echo "  log             - показать текущий и предыдущий журналы модуля"

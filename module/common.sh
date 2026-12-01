@@ -8,7 +8,7 @@ export PATH="/data/adb/ksu/bin:/system/bin:/vendor/bin:/odm/bin:$PATH"
 : "${PATCH_DIR:=$STATE/patched}"
 : "${LOG:=$STATE/module.log}"
 : "${SETTINGS_BIN:=/system/bin/settings}"
-: "${PATCHER_VER:=3.3.1}"
+: "${PATCHER_VER:=3.4}"
 : "${TARGET_VID:=3302}"
 : "${TARGET_PID:=3344}"
 
@@ -24,6 +24,14 @@ get_mod_version() {
     grep '^version=' "$MODDIR/module.prop" 2>/dev/null | head -n 1 | cut -d= -f2
   else
     echo "unknown"
+  fi
+}
+
+get_mod_version_code() {
+  if [ -f "$MODDIR/module.prop" ]; then
+    grep '^versionCode=' "$MODDIR/module.prop" 2>/dev/null | head -n 1 | cut -d= -f2
+  else
+    echo "0"
   fi
 }
 
@@ -441,4 +449,38 @@ restore_orig_settings() {
   fi
   log_msg "ОШИБКА: не удалось восстановить часть настроек, снимок сохранён для повтора"
   return 1
+}
+
+test_overlays_dry_run() {
+  echo "=== Диагностика ODM-оверлеев (dry-run) ==="
+  if is_our_mount "$SRC_FX" || is_our_mount "$SRC_POL" || is_our_mount "$SRC_VOL"; then
+    echo "[ИНФО] Оверлеи уже смонтированы поверх /odm. Живой dry-run невозможен поверх патченых файлов."
+    if [ -f "$STATE/build.sig" ]; then
+      echo "--- Сохранённая сигнатура исходников (build.sig) ---"
+      cat "$STATE/build.sig"
+    fi
+    return 0
+  fi
+  DR_DIR="$RUN/dry_run"
+  rm -rf "$DR_DIR"
+  mkdir -p "$DR_DIR/state" "$DR_DIR/patched"
+  if (
+    STATE="$DR_DIR/state"
+    PATCH_DIR="$DR_DIR/patched"
+    LOG="$DR_DIR/dry_run.log"
+    DST_FX="$DR_DIR/patched/audio_effects_config.xml"
+    DST_POL="$DR_DIR/patched/audio_module_config_primary.xml"
+    DST_VOL="$DR_DIR/patched/default_volume_tables.xml"
+    generate_overlays
+  ); then
+    cat "$DR_DIR/dry_run.log" 2>/dev/null || true
+    echo "[ОК] Все 3 оверлея успешно сгенерированы и прошли валидацию на текущем /odm"
+    rm -rf "$DR_DIR"
+    return 0
+  else
+    cat "$DR_DIR/dry_run.log" 2>/dev/null || true
+    echo "[ОШИБКА] Генерация на текущем /odm не прошла валидацию"
+    rm -rf "$DR_DIR"
+    return 1
+  fi
 }

@@ -23,15 +23,21 @@ jobs:
       - name: Клонирование репозитория
         uses: actions/checkout@v4
 
-      - name: Проверка совпадения тега и module.prop
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Проверка синхронизации версий (module.prop, common.sh, документация, тег)
         run: |
           PROP_VER="$(grep '^version=' module/module.prop | cut -d= -f2)"
-          if [ "${GITHUB_REF_NAME}" != "${PROP_VER}" ]; then
-            echo "ОШИБКА: тег '${GITHUB_REF_NAME}' не совпадает с version='${PROP_VER}' в module/module.prop"
+          PATCH_VER="$(grep 'PATCHER_VER:=' module/common.sh | sed 's/.*PATCHER_VER:=\([^}"]*\).*/\1/')"
+          if [ "$PROP_VER" != "v$PATCH_VER" ]; then
+            echo "ОШИБКА: module.prop ($PROP_VER) != PATCHER_VER (v$PATCH_VER)"
             exit 1
           fi
-          echo "Версия тега подтверждена: ${PROP_VER}"
+          grep -q "$PROP_VER" README.md || { echo "ОШИБКА: $PROP_VER отсутствует в README.md"; exit 1; }
+          grep -q "$PROP_VER" docs/ARCHITECTURE.md || { echo "ОШИБКА: $PROP_VER отсутствует в docs/ARCHITECTURE.md"; exit 1; }
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "$PROP_VER" ]; then
+            echo "ОШИБКА: тег '${GITHUB_REF_NAME}' != version='${PROP_VER}' в module/module.prop"
+            exit 1
+          fi
+          echo "[ОК] Все версии синхронизированы: ${PROP_VER}"
 
       - name: Настройка JDK 17
         uses: actions/setup-java@v4
@@ -50,7 +56,7 @@ jobs:
       - name: Запуск автотестов XML, маршрутов, микшера и транзакций
         run: ./tests/run_tests.sh
 
-      - name: Компиляция S12Peq.java -> s12peq.dex и тесты пресетов
+      - name: Компиляция S12Peq.java -> s12peq.dex, RBJ self-test и тесты пресетов
         run: |
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           ANDROID_JAR="$(find "$SDK/platforms" -name android.jar -type f | sort -V | tail -n 1)"
@@ -60,14 +66,15 @@ jobs:
             echo "ОШИБКА: android.jar или d8 не найдены в $SDK"
             exit 1
           fi
-          echo "SDK android.jar: $ANDROID_JAR"
-          echo "SDK d8:          $D8_BIN"
 
           mkdir -p build/cls build/dex
           javac -source 8 -target 8 -Xlint:all,-options -classpath "$ANDROID_JAR" \
             -d build/cls java/src/S12Peq.java
 
-          # Автотесты парсера и антиклиппинга S12Peq.java
+          # 1. Математический self-test формул RBJ (PK, LSC, HSC)
+          java -cp "build/cls:${ANDROID_JAR}" S12Peq --self-test
+
+          # 2. Тесты парсера Equalizer APO и антиклиппинга
           OUT_CLEAN="$(java -cp "build/cls:${ANDROID_JAR}" S12Peq --validate-only module/presets/clean.txt)"
           echo "Тест clean.txt: $OUT_CLEAN"
           echo "$OUT_CLEAN" | grep -q "S12PEQ_VALID преамп=-2.00"
@@ -85,12 +92,10 @@ jobs:
           RC_EXT=0
           java -cp "build/cls:${ANDROID_JAR}" S12Peq --validate-only tests/fixtures/peq_extreme_invalid.txt || RC_EXT=$?
           [ "$RC_EXT" -eq 3 ] || { echo "ОШИБКА: экстремальный пресет не отклонён (код=$RC_EXT)"; exit 1; }
-          echo "[ОК] Экстремальный пресет (>+24 дБ) отклонён с кодом 3"
 
           RC_Q=0
           java -cp "build/cls:${ANDROID_JAR}" S12Peq --validate-only tests/fixtures/peq_bad_q.txt || RC_Q=$?
           [ "$RC_Q" -eq 3 ] || { echo "ОШИБКА: пресет с Q=0 не отклонён (код=$RC_Q)"; exit 1; }
-          echo "[ОК] Пресет с Q=0 отклонён с кодом 3"
 
           "$D8_BIN" --min-api 28 --lib "$ANDROID_JAR" --output build/dex build/cls/*.class
           ls -lh build/dex/classes.dex
@@ -104,6 +109,7 @@ jobs:
           mkdir -p dist
           cp -r module/* dist/
           cp build/dex/classes.dex dist/s12peq.dex
+          sha256sum dist/s12peq.dex | cut -d' ' -f1 > dist/s12peq.dex.sha256
 
           chmod 0755 \
             dist/common.sh \
@@ -117,13 +123,11 @@ jobs:
 
           (cd dist && zip -r9 "../${ZIP_NAME}" .)
 
-          for req in module.prop skip_mount s12peq.dex common.sh customize.sh post-fs-data.sh service.sh action.sh uninstall.sh bin/s12audio presets/clean.txt META-INF/com/google/android/update-binary; do
+          for req in module.prop skip_mount s12peq.dex s12peq.dex.sha256 common.sh customize.sh post-fs-data.sh service.sh action.sh uninstall.sh bin/s12audio presets/clean.txt META-INF/com/google/android/update-binary; do
             unzip -l "${ZIP_NAME}" | grep -q " ${req}$" || { echo "ОШИБКА: в ZIP отсутствует ${req}"; exit 1; }
           done
 
           sha256sum "${ZIP_NAME}" > "${ZIP_NAME}.sha256"
-          ls -lh "${ZIP_NAME}" "${ZIP_NAME}.sha256"
-
           echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
@@ -156,7 +160,7 @@ jobs:
           body: |
             ### OP15 Чистый USB-звук (S12 Ultra / DT01 PRO) — ${{ needs.build.outputs.version }}
 
-            Готовый модуль KernelSU, собранный и проверенный через GitHub Actions (`shellcheck`, XML edge-case / маршрутные / транзакционные тесты, валидация Equalizer APO в `S12Peq`, компиляция против официального `android.jar`).
+            Готовый модуль KernelSU, собранный и проверенный через GitHub Actions (`shellcheck`, тесты XML и `<volumes>` ColorOS 17, маршруты, транзакции, RBJ `--self-test` и `SHA-256` для `s12peq.dex`).
 
             **Установка:**
             1. Скачайте `${{ needs.build.outputs.zip_name }}`.

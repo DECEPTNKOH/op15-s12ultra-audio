@@ -48,6 +48,8 @@ public class S12Peq {
         return val;
     }
 
+    // Точные аналитические передаточные функции 2-го порядка из RBJ Audio EQ Cookbook
+    // в непрерывной s-области (s = j*f/fc, без частотного сжатия у границы Найквиста).
     private static double evalFilterDb(int type, double fc, double gainDb, double q, double f) {
         if (Math.abs(gainDb) < 1e-6) return 0.0;
         double A = Math.pow(10.0, gainDb / 40.0);
@@ -84,6 +86,31 @@ public class S12Peq {
         return total;
     }
 
+    private static void assertNear(String name, double actual, double expected, double tol) {
+        if (Math.abs(actual - expected) > tol) {
+            throw new AssertionError(String.format(
+                    Locale.US, "%s: получено %.4f дБ, ожидалось %.4f +- %.4f дБ", name, actual, expected, tol));
+        }
+    }
+
+    private static void runSelfTest() {
+        double qButter = 1.0 / Math.sqrt(2.0);
+        assertNear("PK@fc", evalFilterDb(1, 1000.0, 6.0, 1.414, 1000.0), 6.0, 0.01);
+        assertNear("PK@dc", evalFilterDb(1, 1000.0, 6.0, 1.414, 20.0), 0.0, 0.05);
+        assertNear("PK@hf", evalFilterDb(1, 1000.0, 6.0, 1.414, 20000.0), 0.0, 0.05);
+
+        assertNear("LSC@dc", evalFilterDb(2, 100.0, 6.0, qButter, 10.0), 6.0, 0.05);
+        assertNear("LSC@fc", evalFilterDb(2, 100.0, 6.0, qButter, 100.0), 3.0, 0.01);
+        assertNear("LSC@hf", evalFilterDb(2, 100.0, 6.0, qButter, 10000.0), 0.0, 0.05);
+
+        assertNear("HSC@dc", evalFilterDb(3, 10000.0, -6.0, qButter, 100.0), 0.0, 0.05);
+        assertNear("HSC@fc", evalFilterDb(3, 10000.0, -6.0, qButter, 10000.0), -3.0, 0.01);
+        assertNear("HSC@hf", evalFilterDb(3, 10000.0, -6.0, qButter, 100000.0), -6.0, 0.05);
+
+        System.out.println("S12PEQ_SELFTEST_OK (9/9 RBJ s-domain checks)");
+        System.exit(0);
+    }
+
     private static void safeRelease() {
         DynamicsProcessing dp = activeDp;
         activeDp = null;
@@ -104,6 +131,10 @@ public class S12Peq {
         String peqPath;
         int sessionId = 0;
 
+        if (args.length == 1 && "--self-test".equals(args[0])) {
+            runSelfTest();
+            return;
+        }
         if (args.length == 2 && "--validate-only".equals(args[0])) {
             validateOnly = true;
             peqPath = args[1];

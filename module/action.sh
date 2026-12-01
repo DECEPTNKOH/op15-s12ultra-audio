@@ -1,5 +1,8 @@
 #!/system/bin/sh
-. /data/adb/modules/op15_s12ultra_dt01pro/common.sh
+SCRIPT_PATH="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+MODDIR="$(dirname "$SCRIPT_PATH")"
+# shellcheck disable=SC1090
+. "$MODDIR/common.sh"
 
 CUR="$(cat "$STATE/eq_profile" 2>/dev/null || echo clean)"
 if [ "$CUR" = "off" ]; then
@@ -17,12 +20,12 @@ atomic_write "$STATE/eq_profile" "$NEXT"
 mkdir -p "$RUN"
 touch "$RUN/reload.req"
 
-echo "=== OP15 Чистый USB-звук ($(get_mod_version)) ==="
-echo "Запрос переключения PEQ: $CUR -> $NEXT"
+echo "=== OP15 Чистый USB-звук ($(get_mod_version), code$(get_mod_version_code)) ==="
+echo "Запрос переключения PEQ: $CUR ->$NEXT"
 
 if [ "$(cat "$RUN/dac.state" 2>/dev/null)" = "connected" ]; then
   W=0
-  while [ -f "$RUN/reload.req" ] && [ "$W" -lt 5 ]; do
+  while [ -f "$RUN/reload.req" ] && [ "$W" -lt 6 ]; do
     sleep 1
     W=$((W + 1))
   done

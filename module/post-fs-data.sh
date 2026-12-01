@@ -8,7 +8,7 @@ rm -f "$RUN/overlays.ready"
 if [ -s "$LOG" ]; then
   mv "$LOG" "${LOG}.prev" 2>/dev/null || true
 fi
-log_msg "=== Старт post-fs-data ($(get_mod_version)) ==="
+log_msg "=== Старт post-fs-data ($(get_mod_version), code $(get_mod_version_code)) ==="
 
 if [ -f "$STATE/watchdog_tripped" ]; then
   log_msg "Пропуск монтирования ODM: ранее сработал Watchdog"
