@@ -60,7 +60,7 @@ elif ! grep -Eq 'oplus_audiox_sw|oplusaudiox' "$REQ_FX"; then
   abort "! Ошибка: в $REQ_FX не найдена секция Oplus AudioX — структура прошивки отличается"
 fi
 
-if ! grep -q 'name="deep_buffer_out"' "$REQ_POL" \vert{}\vert{} ! grep -q 'tagName="usb_headset"' "$REQ_POL"; then
+if ! grep -q 'name="deep_buffer_out"' "$REQ_POL" || ! grep -q 'tagName="usb_headset"' "$REQ_POL"; then
   abort "! Ошибка: в $REQ_POL не найдены порты deep_buffer_out / usb_headset"
 fi
 if ! grep -q 'DEFAULT_MEDIA_VOLUME_CURVE_USB_HEADSET' "$REQ_VOL"; then
@@ -69,7 +69,7 @@ fi
 ui_print "- Проверка совместимости /odm пройдена (3/3 XML)"
 
 mkdir -p "$STATE"
-[ -f "$STATE/eq_profile" ] \vert{}\vert{} echo "clean" > "$STATE/eq_profile"
+[ -f "$STATE/eq_profile" ] || echo "clean" > "$STATE/eq_profile"
 if [ ! -f /sdcard/S12_Ultra_Custom_PEQ.txt ]; then
   cp "$MODPATH/presets/clean.txt" /sdcard/S12_Ultra_Custom_PEQ.txt 2>/dev/null || true
 fi
