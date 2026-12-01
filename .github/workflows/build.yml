@@ -1,0 +1,106 @@
+name: Сборка KernelSU-модуля
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Компиляция DEX и упаковка ZIP
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Клонирование репозитория
+        uses: actions/checkout@v4
+
+      - name: Настройка JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Проверка синтаксиса shell-скриптов
+        run: |
+          for f in module/*.sh module/bin/s12audio; do
+            echo "Проверка: $f"
+            sh -n "$f"
+          done
+
+      - name: Компиляция S12Peq.java -> s12peq.dex
+        run: |
+          mkdir -p build/cls build/dex
+          javac -source 8 -target 8 -Xlint:-options -d build/cls \
+            java/stubs/android/media/audiofx/AudioEffect.java \
+            java/stubs/android/media/audiofx/DynamicsProcessing.java \
+            java/src/S12Peq.java
+
+          D8_BIN="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name d8 -type f | sort -V | tail -n 1)"
+          if [ -z "$D8_BIN" ]; then
+            echo "ОШИБКА: утилита d8 не найдена в Android SDK"
+            exit 1
+          fi
+          echo "Используется d8: $D8_BIN"
+          "$D8_BIN" --min-api 28 --output build/dex build/cls/S12Peq.class
+          ls -lh build/dex/classes.dex
+
+      - name: Упаковка прошиваемого архива KernelSU
+        id: pack
+        run: |
+          VERSION="$(grep '^version=' module/module.prop | cut -d= -f2)"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          fi
+          ZIP_NAME="op15_s12ultra_dt01pro_${VERSION}.zip"
+
+          mkdir -p dist
+          cp -r module/* dist/
+          cp build/dex/classes.dex dist/s12peq.dex
+
+          chmod 0755 \
+            dist/common.sh \
+            dist/customize.sh \
+            dist/post-fs-data.sh \
+            dist/service.sh \
+            dist/action.sh \
+            dist/uninstall.sh \
+            dist/bin/s12audio \
+            dist/META-INF/com/google/android/update-binary
+
+          (cd dist && zip -r9 "../${ZIP_NAME}" .)
+          sha256sum "${ZIP_NAME}" > "${ZIP_NAME}.sha256"
+          ls -lh "${ZIP_NAME}" "${ZIP_NAME}.sha256"
+
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Загрузка артефакта сборки
+        uses: actions/upload-artifact@v4
+        with:
+          name: op15-s12ultra-audio-${{ steps.pack.outputs.version }}
+          path: |
+            ${{ steps.pack.outputs.zip_name }}
+            ${{ steps.pack.outputs.zip_name }}.sha256
+
+      - name: Публикация GitHub Release (по тегу v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Релиз ${{ steps.pack.outputs.version }}"
+          body: |
+            ### OP15 Чистый USB-звук (S12 Ultra / DT01 PRO) — ${{ steps.pack.outputs.version }}
+
+            Готовый модуль KernelSU, собранный автоматически через GitHub Actions.
+
+            **Установка:**
+            1. Скачайте `${{ steps.pack.outputs.zip_name }}`.
+            2. Установите архив в **KernelSU Manager**.
+            3. **Отключите ЦАП DT01 PRO** перед перезагрузкой телефона.
+            4. После загрузки подключите ЦАП и проверьте тракт командой `s12audio verify`.
+          files: |
+            ${{ steps.pack.outputs.zip_name }}
+            ${{ steps.pack.outputs.zip_name }}.sha256

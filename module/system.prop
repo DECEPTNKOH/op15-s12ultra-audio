@@ -1,0 +1,6 @@
+# Высокоточный 32-битный ресемплер AOSP AudioResamplerDyn (DYN_HIGH_QUALITY = 7)
+af.resampler.quality=7
+# Снятие системного ограничения безопасной громкости
+audio.safemedia.bypass=true
+# Удержание USB-потока активным 8 секунд (уменьшает щелчки ЦАПа на паузах и стыках)
+ro.audio.flinger_standbytime_ms=8000

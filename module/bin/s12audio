@@ -1,0 +1,136 @@
+#!/system/bin/sh
+. /data/adb/modules/op15_s12ultra_dt01pro/common.sh
+
+AF_TMP="$STATE/.af_dump"
+
+show_status() {
+  /system/bin/dumpsys media.audio_flinger > "$AF_TMP" 2>/dev/null
+  EQ_PROF="$(cat "$STATE/eq_profile" 2>/dev/null || echo clean)"
+
+  echo "=== OP15 Чистый USB-звук (S12 Ultra / DT01 PRO) — v3.0 ==="
+  echo "Модуль: $([ -f "$MODDIR/disable" ] && echo ВЫКЛЮЧЕН || echo АКТИВЕН) | Watchdog: $([ -f "$STATE/watchdog_tripped" ] && echo СРАБОТАЛ || echo ОК)"
+  echo "audioserver: $(getprop init.svc.audioserver) | Ресемплер: $(getprop af.resampler.quality) | Сон потока: $(getprop ro.audio.flinger_standbytime_ms) мс"
+  if peq_is_running; then
+    echo "Встроенный PEQ: РАБОТАЕТ (профиль=$EQ_PROF, pid=$(cat "$STATE/peq.pid"))"
+    echo "  -> $(head -n 1 "$STATE/peq.log" 2>/dev/null)"
+  else
+    echo "Встроенный PEQ: ОСТАНОВЛЕН (выбран профиль=$EQ_PROF)"
+  fi
+  echo ""
+  echo "--- Смонтированные ODM-оверлеи ---"
+  mount | grep -E "audio_effects_config|audio_module_config_primary|default_volume_tables" | awk '{print "  " $3}' || echo "  (нет)"
+  echo ""
+  echo "--- Системные флаги Oplus DSP ---"
+  echo "  dirac=$(/system/bin/settings get system oplus_customize_dirac_sound_effect) | dolby_geq=$(/system/bin/settings get system system_dolby_geq_state) | holo=$(/system/bin/settings get secure holo_audio_switch) | safe_vol=$(/system/bin/settings get global audio_safe_volume_state)"
+  echo ""
+  echo "--- USB-ЦАП (CX31993, 3302:3344) ---"
+  CARD_ID="$(awk '/DT01 PRO/{gsub(/\[|\]/,"",$1); print $1; exit}' /proc/asound/cards 2>/dev/null)"
+  if [ -n "$CARD_ID" ]; then
+    echo "  Обнаружен: card$CARD_ID (LETSHUOER DT01 PRO)"
+    tinymix -D "$CARD_ID" 2>/dev/null | grep -E "PCM Playback" | sed 's/^/  /'
+  else
+    echo "  Не подключён (активен профиль динамиков)"
+  fi
+  echo ""
+  echo "--- Активные потоки USB в AudioFlinger ---"
+  awk '
+    /^Output thread / { blk=$0 "\n"; show=0; active=0; next }
+    { blk=blk $0 "\n" }
+    /Output devices:.*USB_HEADSET/ { show=1 }
+    /Standby: no/ { active=1 }
+    /Local log:/ {
+      if (show && active) {
+        n=split(blk, lines, "\n")
+        for (i=1; i<=n; i++) {
+          if (lines[i] ~ /Output thread|Standby:|Standby delay ns|Sample rate:|HAL format:|Output devices:|Delayed writes:|Hal write jitter|Effect Chains|Effect ID|UUID:/)
+            print "  " lines[i]
+        }
+        print ""
+      }
+      blk=""; show=0; active=0
+    }
+  ' "$AF_TMP"
+}
+
+case "$1" in
+  status|"")
+    show_status
+    rm -f "$AF_TMP"
+    ;;
+  verify)
+    show_status
+    echo "--- Итоги диагностики ---"
+    if grep -q "Output thread" "$AF_TMP"; then
+      echo "[ОК] audioserver и AudioFlinger работают штатно"
+      grep -q "41f6c0f4-5d8f-11ec-bf63-0242ac130002" "$AF_TMP" \
+        && echo "[ПРЕДУПРЕЖДЕНИЕ] Oplus AudioX всё ещё активен" \
+        || echo "[ОК] Oplus AudioX полностью удалён из тракта"
+      DP_CNT="$(awk '/name AudioOut_25/{f=1} f && /e0e6539b-1781-7261-676f-6d7573696340/{c++} f && /Local log:/{exit} END{print c+0}' "$AF_TMP")"
+      if [ "$DP_CNT" -eq 1 ]; then
+        echo "[ОК] Встроенный AIDL DynamicsProcessing активен на AudioOut_25"
+      elif [ "$DP_CNT" -gt 1 ]; then
+        echo "[ПРЕДУПРЕЖДЕНИЕ] Обнаружено $DP_CNT эффектов DynamicsProcessing (проверьте сторонние эквалайзеры)"
+      else
+        echo "[ИНФО] Эквалайзер не прикреплён (профиль=$(cat "$STATE/eq_profile" 2>/dev/null))"
+      fi
+      SR="$(awk '/name AudioOut_25/{f=1} f && /Sample rate:/{print $3; exit}' "$AF_TMP")"
+      [ "$SR" = "96000" ] \
+        && echo "[ОК] Частота AudioOut_25: 96000 Гц" \
+        || echo "[ИНФО] Текущая частота AudioOut_25: ${SR:-не активен} Гц"
+    else
+      echo "[ОШИБКА] Дамп AudioFlinger пуст"
+    fi
+    mount | grep -q "audio_effects_config.xml" && echo "[ОК] Оверлей audio_effects_config.xml смонтирован" || echo "[ОШИБКА] audio_effects_config.xml не смонтирован"
+    mount | grep -q "audio_module_config_primary.xml" && echo "[ОК] Оверлей audio_module_config_primary.xml смонтирован" || echo "[ОШИБКА] audio_module_config_primary.xml не смонтирован"
+    mount | grep -q "default_volume_tables.xml" && echo "[ОК] Оверлей default_volume_tables.xml (0.0 дБ USB) смонтирован" || echo "[ОШИБКА] default_volume_tables.xml не смонтирован"
+    rm -f "$AF_TMP"
+    ;;
+  eq)
+    case "$2" in
+      clean|custom|off)
+        echo "$2" > "$STATE/eq_profile"
+        if awk '/DT01 PRO/{found=1} END{exit !found}' /proc/asound/cards 2>/dev/null; then
+          peq_start
+          echo "Профиль встроенного PEQ переключён на лету: $2"
+        else
+          peq_stop
+          echo "Профиль '$2' сохранён (запустится автоматически при подключении DT01 PRO)"
+        fi
+        ;;
+      *)
+        echo "Использование: s12audio eq [clean|custom|off]"
+        echo "  clean  - встроенный профиль для S12 Ultra (по умолчанию)"
+        echo "  custom - пользовательский файл /sdcard/S12_Ultra_Custom_PEQ.txt"
+        echo "  off    - выключить встроенный PEQ"
+        ;;
+    esac
+    ;;
+  rebuild)
+    rm -rf "$STATE/patched" "$STATE/stock.sha256"
+    echo "Кэш ODM-оверлеев очищен. Отключите ЦАП и перезагрузите телефон."
+    ;;
+  disable)
+    peq_stop
+    touch "$MODDIR/disable"
+    /system/bin/settings put system oplus_customize_dirac_sound_effect 1 2>/dev/null || true
+    /system/bin/settings put system system_dolby_geq_state 1 2>/dev/null || true
+    /system/bin/settings put secure holo_audio_switch 1 2>/dev/null || true
+    echo "Модуль ВЫКЛЮЧЕН. Отключите ЦАП и перезагрузите телефон."
+    ;;
+  enable)
+    rm -f "$MODDIR/disable" "$STATE/watchdog_tripped"
+    echo "Модуль ВКЛЮЧЁН. Отключите ЦАП и перезагрузите телефон."
+    ;;
+  log)
+    cat "$LOG" 2>/dev/null || echo "Журнал пока пуст."
+    ;;
+  *)
+    echo "Использование: s12audio [команда]"
+    echo "  status          - текущее состояние тракта, ЦАПа и PEQ"
+    echo "  verify          - полная диагностика модуля [ОК / ОШИБКА]"
+    echo "  eq <профиль>    - переключить PEQ на лету (clean | custom | off)"
+    echo "  rebuild         - пересобрать ODM-оверлеи после OTA"
+    echo "  disable|enable  - отключить или включить модуль"
+    echo "  log             - показать журнал работы модуля"
+    ;;
+esac

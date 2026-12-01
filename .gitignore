@@ -1,0 +1,7 @@
+build/
+dist/
+*.dex
+*.class
+*.zip
+*.log
+.DS_Store

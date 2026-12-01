@@ -1,0 +1,8 @@
+# Профиль Clean для Letshuoer S12 Ultra (ровный вокал, контроль ВЧ, широкая сцена)
+Preamp: -2.0 dB
+Filter 1: ON LSC Fc 60 Hz Gain 1.5 dB Q 0.70
+Filter 2: ON PK Fc 180 Hz Gain 1.2 dB Q 1.00
+Filter 3: ON PK Fc 3000 Hz Gain -2.5 dB Q 1.40
+Filter 4: ON PK Fc 5500 Hz Gain -2.0 dB Q 2.20
+Filter 5: ON PK Fc 8000 Hz Gain -3.5 dB Q 3.00
+Filter 6: ON HSC Fc 12500 Hz Gain 0.5 dB Q 0.70
