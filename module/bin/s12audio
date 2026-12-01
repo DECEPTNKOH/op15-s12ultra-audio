@@ -214,14 +214,16 @@ case "$1" in
           echo "[ИНФО] Активны полная шкала 0.0 дБ (148/148) и bypass лимита громкости"
         fi
       else
-        echo "[ПРЕДУПРЕЖДЕНИЕ] Микшер card$CARD_ID: $MIX_LIVE"
+        echo "[ОШИБКА] Микшер card$CARD_ID отличается от 148/148: $MIX_LIVE"
+        ERR_CNT=$((ERR_CNT + 1))
       fi
 
       if [ "$USB_STDBY" = "no" ]; then
         if [ "$USB_SR" = "96000" ]; then
           echo "[ОК] Активный USB-поток работает на 96000 Гц"
         else
-          echo "[ПРЕДУПРЕЖДЕНИЕ] Активный USB-поток работает на ${USB_SR:-?} Гц вместо 96000 Гц"
+          echo "[ОШИБКА] Активный USB-поток работает на ${USB_SR:-?} Гц вместо 96000 Гц"
+          ERR_CNT=$((ERR_CNT + 1))
         fi
       else
         echo "[ИНФО] USB-поток в режиме ожидания (воспроизведение не активно)"
@@ -296,7 +298,7 @@ case "$1" in
     exit $?
     ;;
   rebuild)
-    rm -rf "$STATE/patched" "$STATE/build.sig" "$STATE/stock.sha256"
+    rm -rf "$STATE/patched" "$STATE/build.sig" "$STATE/patched.sha256" "$STATE/stock.sha256"
     echo "Кэш ODM-оверлеев очищен. Отключите ЦАП и перезагрузите телефон."
     ;;
   disable)

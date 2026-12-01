@@ -24,14 +24,17 @@ if [ ! -f "$MODPATH/s12peq.dex" ]; then
   abort "! Ошибка: в архиве отсутствует s12peq.dex. Используйте готовый релиз из GitHub Actions."
 fi
 
-if [ -f "$MODPATH/s12peq.dex.sha256" ]; then
-  EXP_DEX_SHA="$(tr -d ' \r\n' < "$MODPATH/s12peq.dex.sha256")"
-  GOT_DEX_SHA="$(sha256sum "$MODPATH/s12peq.dex" 2>/dev/null | cut -d' ' -f1)"
-  if [ -n "$EXP_DEX_SHA" ] && [ "$EXP_DEX_SHA" != "$GOT_DEX_SHA" ]; then
-    abort "! Ошибка: повреждён s12peq.dex (SHA-256 не совпадает)"
-  fi
-  ui_print "- Целостность s12peq.dex подтверждена (SHA-256)"
+if [ ! -s "$MODPATH/s12peq.dex.sha256" ]; then
+  abort "! Ошибка: в архиве отсутствует или пуст s12peq.dex.sha256"
 fi
+EXP_DEX_SHA="$(tr -d ' \r\n' < "$MODPATH/s12peq.dex.sha256")"
+GOT_DEX_SHA="$(sha256sum "$MODPATH/s12peq.dex" 2>/dev/null | cut -d' ' -f1)"
+if [ -z "$EXP_DEX_SHA" ]; then
+  abort "! Ошибка: пустой SHA-256 в s12peq.dex.sha256"
+elif [ "$EXP_DEX_SHA" != "$GOT_DEX_SHA" ]; then
+  abort "! Ошибка: повреждён s12peq.dex (SHA-256 не совпадает)"
+fi
+ui_print "- Целостность s12peq.dex подтверждена (SHA-256)"
 
 if [ ! -x /data/adb/ksu/bin/busybox ] && ! command -v awk >/dev/null 2>&1; then
   abort "! Ошибка: не найден awk (требуется busybox KernelSU или системный awk)."
@@ -119,7 +122,7 @@ ui_print "   Модуль включает шкалу 0.0 дБ, микшер    
 ui_print "   148/148 и снимает лимит громкости Android. "
 ui_print "   Проверяйте уровень перед включением трека! "
 ui_print "----------------------------------------------"
-ui_print " Установка ${MOD_VER:-v3.4} завершена!"
+ui_print " Установка ${MOD_VER:-v3.5} завершена!"
 ui_print " ВАЖНО: перед перезагрузкой отключите ЦАП     "
 ui_print " DT01 PRO, чтобы встроенный звук занял card0. "
 ui_print "----------------------------------------------"

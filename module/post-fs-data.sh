@@ -24,6 +24,17 @@ if [ ! -f "$DST_FX" ] || [ ! -f "$DST_POL" ] || [ ! -f "$DST_VOL" ] || [ "$CUR_S
   NEED_GEN=1
 fi
 
+if [ "$NEED_GEN" = "0" ]; then
+  CUR_PATCH_SIG="$(sha256sum "$DST_FX" "$DST_POL" "$DST_VOL" 2>/dev/null || true)"
+  OLD_PATCH_SIG="$(cat "$STATE/patched.sha256" 2>/dev/null || true)"
+  if [ -z "$OLD_PATCH_SIG" ]; then
+    NEED_GEN=1
+  elif [ "$CUR_PATCH_SIG" != "$OLD_PATCH_SIG" ]; then
+    log_msg "ПРЕДУПРЕЖДЕНИЕ: кэш оверлеев повреждён (patched.sha256 не совпал) — перегенерация"
+    NEED_GEN=1
+  fi
+fi
+
 if [ "$NEED_GEN" = "1" ]; then
   log_msg "Генерация ODM-оверлеев (v$PATCHER_VER) из актуальной прошивки..."
   if ! generate_overlays; then

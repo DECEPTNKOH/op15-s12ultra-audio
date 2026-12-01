@@ -283,9 +283,13 @@ public class S12Peq {
 
         double logMin = Math.log(20.0);
         double logMax = Math.log(22000.0);
-        for (int s = 0; s < 200; s++) {
-            double f = Math.exp(logMin + (logMax - logMin) * s / 199.0);
+        for (int s = 0; s < 2048; s++) {
+            double f = Math.exp(logMin + (logMax - logMin) * s / 2047.0);
             double db = evalTotalDb(fType, fFc, fGain, fQ, fCount, f);
+            if (db > maxBoostDb) maxBoostDb = db;
+        }
+        for (int k = 0; k < fCount; k++) {
+            double db = evalTotalDb(fType, fFc, fGain, fQ, fCount, fFc[k]);
             if (db > maxBoostDb) maxBoostDb = db;
         }
 

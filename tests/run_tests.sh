@@ -178,3 +178,46 @@ usb_ref = root.find(".//reference[@name='DEFAULT_MEDIA_VOLUME_CURVE_USB_HEADSET'
 assert "80,0" in [p.text for p in usb_ref.findall("point")]
 print("[ОК] Формат ColorOS 17 (<volumes>) валиден и пропатчен")
 PY
+
+echo "=== 8. Тесты v3.5 (мульти-устройства, комментарий AudioX, отказ транзакции, read_kv_file) ==="
+check_route "$ROOT/tests/fixtures/af_route_multidev.txt" "mixed"
+
+if STATE="$WORK/state_cmt" \
+   PATCH_DIR="$WORK/patched_cmt" \
+   LOG="$WORK/test_cmt.log" \
+   SRC_FX="$ROOT/tests/fixtures/commented_audio_effects.xml" \
+   SRC_POL="$ROOT/tests/fixtures/audio_module_config_primary.xml" \
+   SRC_VOL="$ROOT/tests/fixtures/default_volume_tables.xml" \
+   DST_FX="$WORK/patched_cmt/audio_effects_config.xml" \
+   DST_POL="$WORK/patched_cmt/audio_module_config_primary.xml" \
+   DST_VOL="$WORK/patched_cmt/default_volume_tables.xml" \
+   sh -c ". '$ROOT/module/common.sh' && generate_overlays"; then
+  echo "[ОШИБКА] Закомментированный AudioX ошибочно засчитан как удаление!"
+  exit 1
+fi
+echo "[ОК] Закомментированный AudioX корректно отклонён"
+
+FAIL_BIN="$WORK/mock/settings_fail"
+cat <<'FEOF' > "$FAIL_BIN"
+#!/bin/sh
+exit 1
+FEOF
+chmod 0755 "$FAIL_BIN"
+
+if STATE="$WORK/tx_fail" LOG="$WORK/tx_fail.log" SETTINGS_BIN="$FAIL_BIN" \
+   sh -c ". '$ROOT/module/common.sh' && begin_dac_settings_tx"; then
+  echo "[ОШИБКА] Сбой чтения settings не прервал транзакцию!"
+  exit 1
+fi
+[ ! -f "$WORK/tx_fail/orig_settings.env" ] && [ ! -f "$WORK/tx_fail/settings_tx.pending" ]
+echo "[ОК] Сбой чтения settings безопасно отменяет транзакцию без артефактов"
+
+mkdir -p "$WORK/kv_test"
+printf "ORIG_DIRAC='1'\nORIG_HOLO=__UNSET__\n" > "$WORK/kv_test/orig.env"
+sh -c "
+  set -e
+  . '$ROOT/module/common.sh'
+  [ \"\$(read_kv_file '$WORK/kv_test/orig.env' ORIG_DIRAC)\" = '1' ]
+  [ \"\$(read_kv_file '$WORK/kv_test/orig.env' ORIG_HOLO)\" = '__UNSET__' ]
+"
+echo "[ОК] Безопасное чтение orig_settings.env (без sourcing) работает"

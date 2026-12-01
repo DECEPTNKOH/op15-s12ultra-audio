@@ -4,6 +4,26 @@ MODDIR="${0%/*}"
 
 mkdir -p "$STATE" "$RUN"
 
+LOCK_DIR="$RUN/service.lock"
+acquire_service_lock() {
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    printf '%s\n' "$$" > "$LOCK_DIR/pid"
+    return 0
+  fi
+  OLD_LOCK_PID="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+  if [ -n "$OLD_LOCK_PID" ] && [ -d "/proc/$OLD_LOCK_PID" ] \
+     && tr '\0' ' ' < "/proc/$OLD_LOCK_PID/cmdline" 2>/dev/null | grep -q "service.sh"; then
+    log_msg "Дубликат service.sh обнаружен (активен pid=$OLD_LOCK_PID) — выход"
+    return 1
+  fi
+  rm -rf "$LOCK_DIR"
+  mkdir "$LOCK_DIR" 2>/dev/null || return 1
+  printf '%s\n' "$$" > "$LOCK_DIR/pid"
+  return 0
+}
+acquire_service_lock || exit 0
+trap 'rm -rf "$LOCK_DIR"' EXIT INT TERM
+
 CACHED_DAC=""
 DAC_PATH=""
 
@@ -133,7 +153,9 @@ apply_dac_profile() {
   DEV_PATH="$1"
   log_msg "Подключён DT01 PRO ($DEV_PATH). Применяю USB-профиль."
 
-  begin_dac_settings_tx || true
+  if ! begin_dac_settings_tx; then
+    log_msg "ПРЕДУПРЕЖДЕНИЕ: транзакция USB-флагов Oplus не выполнена"
+  fi
 
   if [ -r "$DEV_PATH/power/control" ] && [ -w "$DEV_PATH/power/control" ]; then
     cat "$DEV_PATH/power/control" > "$RUN/usb_power_orig" 2>/dev/null || true
@@ -328,6 +350,7 @@ while true; do
     LAST_AS_PID="$CUR_AS_PID"
     BINDER_FAILS=0
     peq_stop
+    set_peq_state "reloading"
     reset_peq_backoff
     if [ "$CRASH_CNT" -ge 3 ]; then
       trigger_watchdog_rollback "циклические падения audioserver ($CRASH_CNT раза за 180с)"
@@ -352,7 +375,10 @@ while true; do
       TICK=0
     fi
 
-    if [ "$((TICK % 2))" -eq 0 ]; then
+    WANT_PROF="$(cat "$STATE/eq_profile" 2>/dev/null || echo clean)"
+    POLL_MOD=2
+    [ "$WANT_PROF" = "off" ] && POLL_MOD=10
+    if [ "$((TICK % POLL_MOD))" -eq 0 ]; then
       if NEW_ROUTE="$(detect_audio_route)"; then
         BINDER_FAILS=0
       else
@@ -373,8 +399,6 @@ while true; do
         fi
       fi
     fi
-
-    WANT_PROF="$(cat "$STATE/eq_profile" 2>/dev/null || echo clean)"
     if [ "$WANT_PROF" = "off" ]; then
       if peq_is_running || [ "$PEQ_STATE" != "off" ]; then
         peq_stop
@@ -395,6 +419,12 @@ while true; do
           fi
         fi
       else
+        if [ "$PEQ_STATE" = "running" ]; then
+          ERR_TAIL="$(tail -n 1 "$RUN/peq.log" 2>/dev/null || true)"
+          log_msg "ПРЕДУПРЕЖДЕНИЕ: S12Peq завершился после запуска (${ERR_TAIL:-нет вывода})"
+          rm -f "$RUN/peq.pid" "$RUN/peq.starttime"
+          schedule_peq_backoff
+        fi
         if [ "$PEQ_STATE" != "failed" ] && [ "$PEQ_STATE" != "failed_preset" ] && [ "$PEQ_STATE" != "failed_dex" ]; then
           NOW_UP="$(get_uptime_sec)"
           if [ "$NOW_UP" -ge "$PEQ_NEXT_TRY" ]; then
@@ -431,7 +461,7 @@ while true; do
       restore_orig_settings || true
     fi
     IDLE_TICKS=$((IDLE_TICKS + 1))
-    if [ "$((IDLE_TICKS % 5))" -eq 0 ]; then
+    if [ "$((IDLE_TICKS % 20))" -eq 0 ]; then
       if check_audioserver_health; then
         BINDER_FAILS=0
       else

@@ -1,6 +1,6 @@
 id=op15_s12ultra_dt01pro
 name=OP15 Чистый USB-звук (S12 Ultra / DT01 PRO)
-version=v3.4
-versionCode=340
+version=v3.5
+versionCode=350
 author=Zeazurus
 description=Автономный аудиотракт USB для OnePlus 15 (ColorOS 17) и ЦАП LETSHUOER DT01 PRO (CX31993) + S12 Ultra: 96 кГц / 24 бит, удаление Oplus AudioX, полная шкала USB 0.0 дБ, DYN_HIGH (7), встроенный 32-полосный AIDL PEQ (Equalizer APO), транзакционные оверлеи, проверка DEX SHA-256 и Watchdog.

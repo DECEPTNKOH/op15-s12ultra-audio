@@ -1,0 +1,5 @@
+Output thread 0xb400001, name AudioOut_25, tid 4270, type 0 (MIXER):
+  Standby: no
+  Sample rate: 96000 Hz
+  Output devices: 0x4000002 (AUDIO_DEVICE_OUT_SPEAKER, AUDIO_DEVICE_OUT_USB_HEADSET)
+  Local log:

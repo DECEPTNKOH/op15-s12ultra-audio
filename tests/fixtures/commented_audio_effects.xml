@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<audio_effects_conf version="2.0">
+    <libraries>
+        <library name="dynamics_processing" path="libdynamicsprocessingaidl.so"/>
+        <!-- <library name="oplus_audiox_sw" path="libOplusAudioxAidl.so"/> -->
+    </libraries>
+</audio_effects_conf>

@@ -8,7 +8,7 @@ export PATH="/data/adb/ksu/bin:/system/bin:/vendor/bin:/odm/bin:$PATH"
 : "${PATCH_DIR:=$STATE/patched}"
 : "${LOG:=$STATE/module.log}"
 : "${SETTINGS_BIN:=/system/bin/settings}"
-: "${PATCHER_VER:=3.4}"
+: "${PATCHER_VER:=3.5}"
 : "${TARGET_VID:=3302}"
 : "${TARGET_PID:=3344}"
 
@@ -40,7 +40,11 @@ log_msg() {
   printf '[%s] %s\n' "$(date '+%m-%d %H:%M:%S')" "$*" >> "$LOG"
   LINES="$(wc -l < "$LOG" 2>/dev/null || echo 0)"
   if [ "$LINES" -gt 300 ] 2>/dev/null; then
-    tail -n 200 "$LOG" > "${LOG}.tmp" 2>/dev/null && mv "${LOG}.tmp" "$LOG" 2>/dev/null || true
+    if tail -n 200 "$LOG" > "${LOG}.tmp.$$" 2>/dev/null; then
+      mv "${LOG}.tmp.$$" "$LOG" 2>/dev/null || rm -f "${LOG}.tmp.$$"
+    else
+      rm -f "${LOG}.tmp.$$"
+    fi
   fi
 }
 
@@ -57,6 +61,8 @@ run_timeout() {
   shift
   if command -v timeout >/dev/null 2>&1; then
     timeout "$T_SEC" "$@"
+  elif [ -x /data/adb/ksu/bin/busybox ]; then
+    /data/adb/ksu/bin/busybox timeout "$T_SEC" "$@"
   else
     "$@"
   fi
@@ -73,8 +79,13 @@ get_uptime_sec() {
 atomic_write() {
   AW_DST="$1"
   AW_VAL="$2"
-  mkdir -p "$(dirname "$AW_DST")"
-  printf '%s\n' "$AW_VAL" > "${AW_DST}.tmp" && mv "${AW_DST}.tmp" "$AW_DST"
+  AW_TMP="${AW_DST}.tmp.$$"
+  mkdir -p "$(dirname "$AW_DST")" || return 1
+  if printf '%s\n' "$AW_VAL" > "$AW_TMP" && mv "$AW_TMP" "$AW_DST"; then
+    return 0
+  fi
+  rm -f "$AW_TMP"
+  return 1
 }
 
 find_usb_card() {
@@ -95,15 +106,24 @@ compute_build_sig() {
 
 is_our_mount() {
   M_TGT="$1"
-  if [ -r /proc/self/mountinfo ]; then
-    run_awk -v tgt="$M_TGT" '$5 == tgt && $4 ~ /s12audio\/patched\// { found=1 } END { exit !found }' /proc/self/mountinfo 2>/dev/null
-    return $?
-  fi
-  grep -Fq " $M_TGT " /proc/mounts 2>/dev/null
+  [ -r /proc/self/mountinfo ] || return 1
+  run_awk -v tgt="$M_TGT" '
+    $5 == tgt { last_root = $4 }
+    END { exit !(last_root ~ /s12audio\/patched\//) }
+  ' /proc/self/mountinfo 2>/dev/null
+}
+
+has_foreign_mount() {
+  M_TGT="$1"
+  [ -r /proc/self/mountinfo ] || return 1
+  run_awk -v tgt="$M_TGT" '
+    $5 == tgt { last_root = $4; seen = 1 }
+    END { exit !(seen && last_root !~ /s12audio\/patched\//) }
+  ' /proc/self/mountinfo 2>/dev/null
 }
 
 generate_overlays() {
-  mkdir -p "$PATCH_DIR"
+  mkdir -p "$STATE" "$PATCH_DIR"
 
   for S_FILE in "$SRC_FX" "$SRC_POL" "$SRC_VOL"; do
     if [ ! -f "$S_FILE" ]; then
@@ -117,6 +137,9 @@ generate_overlays() {
 
   # 1. Удаление Oplus AudioX с проверкой структуры и сохранности DynamicsProcessing
   run_awk -v cf="$CNT_FILE" '
+    /<!--/ && /-->/ { print; next }
+    /<!--/ && !/-->/ { in_cmt=1 }
+    in_cmt { print; if (/-->/) in_cmt=0; next }
     /oplus_audiox_sw/ || /oplusaudiox/ { rem++; next }
     { print }
     END { print rem + 0 > cf }
@@ -249,12 +272,19 @@ generate_overlays() {
     return 1
   fi
 
-  mv "${DST_FX}.tmp" "$DST_FX"
-  mv "${DST_POL}.tmp" "$DST_POL"
-  mv "${DST_VOL}.tmp" "$DST_VOL"
-  compute_build_sig > "$STATE/build.sig"
-  log_msg "Оверлеи сгенерированы (v$PATCHER_VER): fx(-$FX_REM), pol(db=$DB_HIT,usb=$USB_HIT,spat=$SPAT_HIT), vol(uv=$UV_HIT)"
-  return 0
+  if mv "${DST_FX}.tmp" "$DST_FX" \
+     && mv "${DST_POL}.tmp" "$DST_POL" \
+     && mv "${DST_VOL}.tmp" "$DST_VOL" \
+     && compute_build_sig > "$STATE/build.sig.tmp.$$" \
+     && mv "$STATE/build.sig.tmp.$$" "$STATE/build.sig" \
+     && sha256sum "$DST_FX" "$DST_POL" "$DST_VOL" > "$STATE/patched.sha256.tmp.$$" \
+     && mv "$STATE/patched.sha256.tmp.$$" "$STATE/patched.sha256"; then
+    log_msg "Оверлеи сгенерированы (v$PATCHER_VER): fx(-$FX_REM), pol(db=$DB_HIT,usb=$USB_HIT,spat=$SPAT_HIT), vol(uv=$UV_HIT)"
+    return 0
+  fi
+  rm -f "$STATE/build.sig.tmp.$$" "$STATE/patched.sha256.tmp.$$"
+  log_msg "ОШИБКА: сбой фиксации файлов оверлеев или контрольных сумм"
+  return 1
 }
 
 bind_one() {
@@ -269,6 +299,10 @@ bind_one() {
     if ! chcon "$B_CTX" "$B_DST" 2>/dev/null; then
       chcon --reference="$B_SRC" "$B_DST" 2>/dev/null || log_msg "ПРЕДУПРЕЖДЕНИЕ: не удалось выставить SELinux-контекст $B_CTX на $B_DST"
     fi
+  fi
+  if has_foreign_mount "$B_SRC"; then
+    log_msg "ОШИБКА: на $B_SRC уже смонтирован чужой оверлей"
+    return 1
   fi
   mount --bind "$B_DST" "$B_SRC" || return 1
   is_our_mount "$B_SRC" && [ -r "$B_SRC" ]
@@ -297,8 +331,11 @@ detect_audio_route_from_file() {
       if (!in_blk) return
       if (active) {
         if (dev ~ /BLUETOOTH_A2DP|BLE_HEADSET|BLE_SPEAKER|BLUETOOTH_SCO/) bt_act=1
-        else if (dev ~ /USB_HEADSET|USB_DEVICE/) usb_act=1
-        else if (dev !~ /Empty device/ && dev != "") other_act=1
+        if (dev ~ /USB_HEADSET|USB_DEVICE/) usb_act=1
+        rem = dev
+        gsub(/AUDIO_DEVICE_OUT_(USB_HEADSET|USB_DEVICE|BLUETOOTH_A2DP[A-Z0-9_]*|BLE_HEADSET|BLE_SPEAKER|BLUETOOTH_SCO[A-Z0-9_]*)/, "", rem)
+        if (rem ~ /AUDIO_DEVICE_OUT_|SPEAKER|EARPIECE|WIRED_HEADSET|WIRED_HEADPHONE|HDMI|LINE|AUX_DIGITAL/) other_act=1
+        else if (dev !~ /BLUETOOTH_A2DP|BLE_HEADSET|BLE_SPEAKER|BLUETOOTH_SCO|USB_HEADSET|USB_DEVICE|Empty device/ && dev != "") other_act=1
       }
       in_blk=0; active=0; dev=""
     }
@@ -391,20 +428,43 @@ write_setting_exact() {
   fi
 }
 
+read_kv_file() {
+  RKV_LINE="$(grep "^${2}=" "$1" 2>/dev/null | head -n 1 || true)"
+  if [ -z "$RKV_LINE" ]; then
+    echo "__UNSET__"
+  else
+    printf '%s\n' "${RKV_LINE#*=}" | tr -d "'"
+  fi
+}
+
 begin_dac_settings_tx() {
-  mkdir -p "$STATE"
+  mkdir -p "$STATE" || return 1
   if [ ! -f "$STATE/settings_tx.pending" ]; then
     O_DIRAC="$(read_setting_raw system oplus_customize_dirac_sound_effect)" || { log_msg "ОШИБКА: не удалось прочитать dirac (транзакция отменена)"; return 1; }
     O_GEQ="$(read_setting_raw system system_dolby_geq_state)" || { log_msg "ОШИБКА: не удалось прочитать dolby_geq (транзакция отменена)"; return 1; }
     O_HOLO="$(read_setting_raw secure holo_audio_switch)" || { log_msg "ОШИБКА: не удалось прочитать holo (транзакция отменена)"; return 1; }
     O_SAFE="$(read_setting_raw global audio_safe_volume_state)" || { log_msg "ОШИБКА: не удалось прочитать safe_vol (транзакция отменена)"; return 1; }
-    {
-      printf "ORIG_DIRAC='%s'\n" "$O_DIRAC"
-      printf "ORIG_GEQ='%s'\n" "$O_GEQ"
-      printf "ORIG_HOLO='%s'\n" "$O_HOLO"
-      printf "ORIG_SAFE='%s'\n" "$O_SAFE"
-    } > "$STATE/orig_settings.env.tmp" && mv "$STATE/orig_settings.env.tmp" "$STATE/orig_settings.env"
-    atomic_write "$STATE/settings_tx.pending" "1"
+    SNAP_TMP="$STATE/orig_settings.env.tmp.$$"
+    if ! {
+      printf 'ORIG_DIRAC=%s\n' "$O_DIRAC"
+      printf 'ORIG_GEQ=%s\n' "$O_GEQ"
+      printf 'ORIG_HOLO=%s\n' "$O_HOLO"
+      printf 'ORIG_SAFE=%s\n' "$O_SAFE"
+    } > "$SNAP_TMP"; then
+      rm -f "$SNAP_TMP"
+      log_msg "ОШИБКА: не удалось записать снимок orig_settings.env (настройки не изменены)"
+      return 1
+    fi
+    if ! mv "$SNAP_TMP" "$STATE/orig_settings.env"; then
+      rm -f "$SNAP_TMP"
+      log_msg "ОШИБКА: не удалось сохранить orig_settings.env (настройки не изменены)"
+      return 1
+    fi
+    if ! atomic_write "$STATE/settings_tx.pending" "1"; then
+      rm -f "$STATE/orig_settings.env"
+      log_msg "ОШИБКА: не удалось создать маркер settings_tx.pending (настройки не изменены)"
+      return 1
+    fi
     log_msg "Открыта транзакция настроек: dirac=$O_DIRAC geq=$O_GEQ holo=$O_HOLO safe_vol=$O_SAFE"
   fi
 
@@ -429,12 +489,10 @@ restore_orig_settings() {
     return 1
   fi
 
-  ORIG_DIRAC="__UNSET__"
-  ORIG_GEQ="__UNSET__"
-  ORIG_HOLO="__UNSET__"
-  ORIG_SAFE="__UNSET__"
-  # shellcheck disable=SC1090
-  . "$STATE/orig_settings.env"
+  ORIG_DIRAC="$(read_kv_file "$STATE/orig_settings.env" ORIG_DIRAC)"
+  ORIG_GEQ="$(read_kv_file "$STATE/orig_settings.env" ORIG_GEQ)"
+  ORIG_HOLO="$(read_kv_file "$STATE/orig_settings.env" ORIG_HOLO)"
+  ORIG_SAFE="$(read_kv_file "$STATE/orig_settings.env" ORIG_SAFE)"
 
   REST_ERR=0
   write_setting_exact system oplus_customize_dirac_sound_effect "$ORIG_DIRAC" || REST_ERR=1
