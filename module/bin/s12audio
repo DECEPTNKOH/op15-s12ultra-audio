@@ -5,20 +5,22 @@ mkdir -p "$RUN"
 AF_TMP="$RUN/.cli_af_dump"
 
 find_usb_thread_summary() {
-  # Динамический поиск USB-потока без хардкода AudioOut_25
   run_awk '
-    /^Output thread / { blk=$0 "\n"; name=""; active=0; is_usb=0; next }
+    function save_blk() {
+      if (!is_usb) return
+      if (active) { active_blk=blk; found_active=1 }
+      else if (!found_any) { any_blk=blk; found_any=1 }
+    }
+    /^Output thread / {
+      save_blk()
+      blk=$0 "\n"; active=0; is_usb=0; next
+    }
     { blk=blk $0 "\n" }
     /Standby: no/ { active=1 }
     /Output devices:.*(USB_HEADSET|USB_DEVICE)/ { is_usb=1 }
-    /Local log:/ {
-      if (is_usb) {
-        if (active) { active_blk=blk; found_active=1 }
-        else if (!found_any) { any_blk=blk; found_any=1 }
-      }
-      blk=""; active=0; is_usb=0
-    }
+    /Local log:/ { save_blk(); blk=""; active=0; is_usb=0 }
     END {
+      save_blk()
       out = found_active ? active_blk : any_blk
       if (out != "") {
         n = split(out, lines, "\n")
@@ -31,66 +33,140 @@ find_usb_thread_summary() {
   ' "$AF_TMP"
 }
 
-show_status() {
+collect_live_state() {
   if ! run_timeout 5 /system/bin/dumpsys media.audio_flinger > "$AF_TMP" 2>/dev/null; then
     : > "$AF_TMP"
   fi
 
   MOD_VER="$(get_mod_version)"
-  EQ_PROF="$(cat "$STATE/eq_profile" 2>/dev/null || echo clean)"
-  PEQ_ST="$(cat "$RUN/peq.state" 2>/dev/null || echo unknown)"
-  DAC_ST="$(cat "$RUN/dac.state" 2>/dev/null || echo unknown)"
-  ROUTE_ST="$(cat "$RUN/route.state" 2>/dev/null || echo unknown)"
-
-  echo "=== OP15 Чистый USB-звук (S12 Ultra / DT01 PRO) — $MOD_VER ==="
-  echo "Модуль: $([ -f "$MODDIR/disable" ] && echo ВЫКЛЮЧЕН || echo АКТИВЕН) | Watchdog: $([ -f "$STATE/watchdog_tripped" ] && echo СРАБОТАЛ || echo ОК)"
-  echo "audioserver: $(getprop init.svc.audioserver) (pid=$(pidof audioserver 2>/dev/null | run_awk '{print $1}')) | Ресемплер: $(getprop af.resampler.quality) | Сон потока: $(getprop ro.audio.flinger_standbytime_ms) мс"
-  echo "ЦАП: $DAC_ST | Маршрут: $ROUTE_ST | Желаемый PEQ: $EQ_PROF | Статус PEQ: $PEQ_ST"
-  if peq_is_running; then
-    echo "Процесс PEQ: РАБОТАЕТ (pid=$(cat "$RUN/peq.pid"))"
-    echo "  -> $(head -n 1 "$RUN/peq.log" 2>/dev/null)"
-  elif [ -s "$RUN/peq.log" ] && [ "$PEQ_ST" != "off" ] && [ "$PEQ_ST" != "stopped" ]; then
-    echo "Последнее сообщение PEQ: $(head -n 1 "$RUN/peq.log" 2>/dev/null)"
+  if [ -f "$MODDIR/disable" ]; then
+    MOD_STATE="выключен"
+  else
+    MOD_STATE="активен"
   fi
-  echo ""
-  echo "--- Смонтированные ODM-оверлеи ---"
+
+  if [ -f "$STATE/watchdog_tripped" ]; then
+    WD_STATE="сработал ($(cat "$RUN/overlays.state" 2>/dev/null || echo rollback))"
+  else
+    WD_STATE="ок"
+  fi
+
   M_CNT=0
   for M_F in "$SRC_FX" "$SRC_POL" "$SRC_VOL"; do
-    if is_mounted "$M_F"; then
-      echo "  [Смонтирован] $M_F"
+    if is_our_mount "$M_F"; then
       M_CNT=$((M_CNT + 1))
     fi
   done
-  [ "$M_CNT" -eq 0 ] && echo "  (нет)"
-  echo ""
-  echo "--- Системные флаги Oplus DSP ---"
-  echo "  dirac=$(read_setting_raw system oplus_customize_dirac_sound_effect) | dolby_geq=$(read_setting_raw system system_dolby_geq_state) | holo=$(read_setting_raw secure holo_audio_switch) | safe_vol=$(read_setting_raw global audio_safe_volume_state)"
-  echo ""
-  echo "--- USB-ЦАП (CX31993, 3302:3344) ---"
+
+  AS_SVC="$(getprop init.svc.audioserver)"
+  AS_PID="$(pidof audioserver 2>/dev/null | run_awk '{print $1}')"
+  if grep -q "Output thread" "$AF_TMP"; then
+    AF_OK=1
+    if grep -q "41f6c0f4-5d8f-11ec-bf63-0242ac130002" "$AF_TMP"; then
+      AUDIOX_STATE="активен (не удалён)"
+    else
+      AUDIOX_STATE="отключён"
+    fi
+    LIVE_ROUTE="$(detect_audio_route_from_file "$AF_TMP" 2>/dev/null || echo unknown)"
+  else
+    AF_OK=0
+    AUDIOX_STATE="неизвестно"
+    LIVE_ROUTE="unknown"
+  fi
+
   CARD_ID="$(run_awk '/DT01 PRO/{gsub(/\[|\]/,"",$1); print $1; exit}' /proc/asound/cards 2>/dev/null)"
   if [ -n "$CARD_ID" ]; then
-    echo "  Обнаружен: card$CARD_ID (LETSHUOER DT01 PRO)"
-    tinymix -D "$CARD_ID" 2>/dev/null | grep -E "PCM Playback" | sed 's/^/  /'
+    DAC_LIVE="3302:3344 (подключён)"
+    ALSA_LIVE="card$CARD_ID"
+    MIX_RAW="$(tinymix -D "$CARD_ID" "PCM Playback Volume" 2>/dev/null || true)"
+    if verify_mixer_148 "$MIX_RAW"; then
+      MIX_LIVE="148/148 (0.0 дБ)"
+    elif [ -n "$MIX_RAW" ]; then
+      MIX_LIVE="отличается ($MIX_RAW)"
+    else
+      MIX_LIVE="не прочитан"
+    fi
   else
-    echo "  Не подключён"
+    DAC_LIVE="не подключён"
+    ALSA_LIVE="—"
+    MIX_LIVE="—"
+  fi
+
+  USB_BLK="$(find_usb_thread_summary)"
+  USB_STDBY="$(printf '%s\n' "$USB_BLK" | run_awk '/Standby:/{print $2; exit}')"
+  USB_SR="$(printf '%s\n' "$USB_BLK" | run_awk '/Sample rate:/{print $3; exit}')"
+  USB_FMT="$(printf '%s\n' "$USB_BLK" | run_awk '/HAL format:/{gsub(/[()]/, "", $4); print $4; exit}')"
+  if [ "$USB_STDBY" = "no" ]; then
+    SR_LIVE="${USB_SR:-?} Гц (активен)"
+    FMT_LIVE="${USB_FMT:-?}"
+  elif [ -n "$USB_SR" ]; then
+    SR_LIVE="${USB_SR} Гц (ожидание)"
+    FMT_LIVE="${USB_FMT:-?}"
+  else
+    SR_LIVE="—"
+    FMT_LIVE="—"
+  fi
+
+  EQ_PROF="$(cat "$STATE/eq_profile" 2>/dev/null || echo clean)"
+  PEQ_ST="$(cat "$RUN/peq.state" 2>/dev/null || echo stopped)"
+  if peq_is_running && grep -q "S12PEQ_OK" "$RUN/peq.log" 2>/dev/null; then
+    PEQ_LIVE="работает (pid=$(cat "$RUN/peq.pid"))"
+    PEQ_CTRL="подтверждён"
+    PEQ_PREAMP="$(run_awk '{ for (i=1; i<=NF; i++) if ($i ~ /^преамп=/) { sub(/^преамп=/, "", $i); print $i " дБ"; exit } }' "$RUN/peq.log" 2>/dev/null)"
+    PEQ_EFF="$(run_awk '{ for (i=1; i<=NF; i++) if ($i ~ /^effectId=/) { sub(/^effectId=/, "", $i); print $i; exit } }' "$RUN/peq.log" 2>/dev/null)"
+  else
+    PEQ_LIVE="$PEQ_ST"
+    PEQ_CTRL="нет"
+    PEQ_PREAMP="—"
+    PEQ_EFF=""
+  fi
+
+  if [ -f "$STATE/settings_tx.pending" ]; then
+    SET_LIVE="USB-профиль (транзакция открыта)"
+  else
+    SET_LIVE="исходные настройки"
+  fi
+}
+
+print_status_table() {
+  echo "=== OP15 Чистый USB-звук (S12 Ultra / DT01 PRO) — $MOD_VER ==="
+  printf "%-16s : %s\n" "Модуль" "$MOD_STATE"
+  printf "%-16s : %s/3 смонтировано (overlays.ready=%s)\n" "Оверлеи ODM" "$M_CNT" "$(cat "$RUN/overlays.ready" 2>/dev/null || echo 0)"
+  printf "%-16s : %s\n" "Watchdog" "$WD_STATE"
+  printf "%-16s : %s (pid=%s)\n" "audioserver" "${AS_SVC:-?}" "${AS_PID:-?}"
+  printf "%-16s : %s\n" "Oplus AudioX" "$AUDIOX_STATE"
+  printf "%-16s : %s | ALSA: %s\n" "USB-ЦАП" "$DAC_LIVE" "$ALSA_LIVE"
+  printf "%-16s : %s\n" "Микшер CX31993" "$MIX_LIVE"
+  printf "%-16s : %s (демон: %s)\n" "Маршрут звука" "$LIVE_ROUTE" "$(cat "$RUN/route.state" 2>/dev/null || echo none)"
+  printf "%-16s : %s | Формат: %s\n" "Частота USB" "$SR_LIVE" "$FMT_LIVE"
+  printf "%-16s : %s | Сон потока: %s мс\n" "Ресемплер" "$(getprop af.resampler.quality)" "$(getprop ro.audio.flinger_standbytime_ms)"
+  printf "%-16s : %s (профиль: %s)\n" "Статус PEQ" "$PEQ_LIVE" "$EQ_PROF"
+  printf "%-16s : %s | Преамп: %s\n" "Контроль PEQ" "$PEQ_CTRL" "${PEQ_PREAMP:-—}"
+  printf "%-16s : %s\n" "Настройки Oplus" "$SET_LIVE"
+  if [ -s "$RUN/peq.log" ] && [ "$PEQ_ST" != "off" ] && [ "$PEQ_ST" != "stopped" ]; then
+    echo "  PEQ лог: $(head -n 1 "$RUN/peq.log")"
   fi
   echo ""
-  echo "--- USB-поток в AudioFlinger (автопоиск) ---"
-  USB_INFO="$(find_usb_thread_summary)"
-  if [ -n "$USB_INFO" ]; then
-    printf '%s\n' "$USB_INFO"
+  echo "--- Флаги Oplus DSP ---"
+  echo "  dirac=$(read_setting_raw system oplus_customize_dirac_sound_effect) | dolby_geq=$(read_setting_raw system system_dolby_geq_state) | holo=$(read_setting_raw secure holo_audio_switch) | safe_vol=$(read_setting_raw global audio_safe_volume_state)"
+  echo ""
+  echo "--- USB-поток в AudioFlinger ---"
+  if [ -n "$USB_BLK" ]; then
+    printf '%s\n' "$USB_BLK"
   else
-    echo "  (активный или открытый USB-поток не найден)"
+    echo "  (USB-поток не открыт)"
   fi
 }
 
 case "$1" in
   status|"")
-    show_status
+    collect_live_state
+    print_status_table
     rm -f "$AF_TMP"
     ;;
   verify)
-    show_status
+    collect_live_state
+    print_status_table
     ERR_CNT=0
     echo ""
     echo "--- Итоги диагностики ---"
@@ -100,43 +176,32 @@ case "$1" in
       ERR_CNT=$((ERR_CNT + 1))
     fi
 
-    if grep -q "Output thread" "$AF_TMP"; then
+    if [ "$AF_OK" -eq 1 ]; then
       echo "[ОК] audioserver и AudioFlinger отвечают"
-      if grep -q "41f6c0f4-5d8f-11ec-bf63-0242ac130002" "$AF_TMP"; then
+      if [ "$AUDIOX_STATE" = "отключён" ]; then
+        echo "[ОК] Oplus AudioX отсутствует в AudioFlinger"
+      else
         echo "[ОШИБКА] Oplus AudioX всё ещё активен в AudioFlinger"
         ERR_CNT=$((ERR_CNT + 1))
-      else
-        echo "[ОК] Oplus AudioX отсутствует в AudioFlinger"
       fi
     else
       echo "[ОШИБКА] Не удалось получить дамп AudioFlinger"
       ERR_CNT=$((ERR_CNT + 1))
     fi
 
-    for M_F in "$SRC_FX" "$SRC_POL" "$SRC_VOL"; do
-      if is_mounted "$M_F"; then
-        echo "[ОК] Оверлей $M_F смонтирован"
-      else
-        echo "[ОШИБКА] Оверлей $M_F НЕ смонтирован"
-        ERR_CNT=$((ERR_CNT + 1))
-      fi
-    done
-
-    CARD_ID="$(run_awk '/DT01 PRO/{gsub(/\[|\]/,"",$1); print $1; exit}' /proc/asound/cards 2>/dev/null)"
-    EQ_PROF="$(cat "$STATE/eq_profile" 2>/dev/null || echo clean)"
-    ROUTE_ST="$(cat "$RUN/route.state" 2>/dev/null || echo unknown)"
+    if [ "$M_CNT" -eq 3 ] && [ -f "$RUN/overlays.ready" ]; then
+      echo "[ОК] Все 3 собственных ODM-оверлея смонтированы (overlays.ready=1)"
+    else
+      echo "[ОШИБКА] Смонтировано оверлеев: $M_CNT/3 (overlays.ready=$(cat "$RUN/overlays.ready" 2>/dev/null || echo 0))"
+      ERR_CNT=$((ERR_CNT + 1))
+    fi
 
     if [ -n "$CARD_ID" ]; then
-      VOL_NOW="$(tinymix -D "$CARD_ID" "PCM Playback Volume" 2>/dev/null || true)"
-      if echo "$VOL_NOW" | grep -q "148"; then
-        echo "[ОК] Аппаратный микшер card$CARD_ID подтверждён на 148 (0.0 дБ)"
+      if [ "$MIX_LIVE" = "148/148 (0.0 дБ)" ]; then
+        echo "[ОК] Аппаратный микшер card$CARD_ID подтверждён на 148/148"
       else
-        echo "[ПРЕДУПРЕЖДЕНИЕ] Микшер card$CARD_ID отличается от 148: $VOL_NOW"
+        echo "[ПРЕДУПРЕЖДЕНИЕ] Микшер card$CARD_ID: $MIX_LIVE"
       fi
-
-      USB_BLK="$(find_usb_thread_summary)"
-      USB_SR="$(printf '%s\n' "$USB_BLK" | run_awk '/Sample rate:/{print $3; exit}')"
-      USB_STDBY="$(printf '%s\n' "$USB_BLK" | run_awk '/Standby:/{print $2; exit}')"
 
       if [ "$USB_STDBY" = "no" ]; then
         if [ "$USB_SR" = "96000" ]; then
@@ -149,21 +214,20 @@ case "$1" in
       fi
 
       if [ "$EQ_PROF" = "off" ]; then
-        echo "[ИНФО] Встроенный PEQ отключён пользователем (off)"
-      elif [ "$ROUTE_ST" != "usb" ]; then
-        echo "[ИНФО] Встроенный PEQ на паузе: активен маршрут '$ROUTE_ST'"
+        echo "[ИНФО] Встроенный PEQ выключен пользователем (off)"
+      elif [ "$LIVE_ROUTE" != "usb" ] && [ "$LIVE_ROUTE" != "idle" ]; then
+        echo "[ИНФО] Встроенный PEQ на паузе: активен маршрут '$LIVE_ROUTE'"
       else
-        if peq_is_running && grep -q "S12PEQ_OK" "$RUN/peq.log" 2>/dev/null; then
-          EFF_ID="$(run_awk '{ for (i=1; i<=NF; i++) if ($i ~ /^effectId=/) { sub(/^effectId=/, "", $i); print $i; exit } }' "$RUN/peq.log" 2>/dev/null)"
-          if [ -n "$EFF_ID" ] && printf '%s\n' "$USB_BLK" | grep -q "Effect ID $EFF_ID:"; then
-            echo "[ОК] Встроенный PEQ подтверждён в USB-потоке (Effect ID $EFF_ID)"
+        if [ "$PEQ_CTRL" = "подтверждён" ]; then
+          if [ -n "$PEQ_EFF" ] && printf '%s\n' "$USB_BLK" | grep -q "Effect ID $PEQ_EFF:"; then
+            echo "[ОК] Встроенный PEQ подтверждён в USB-потоке (Effect ID $PEQ_EFF)"
           elif printf '%s\n' "$USB_BLK" | grep -q "e0e6539b-1781-7261-676f-6d7573696340"; then
-            echo "[ОК] AIDL DynamicsProcessing активен в USB-потоке (effectId=${EFF_ID:-?})"
+            echo "[ОК] AIDL DynamicsProcessing активен в USB-потоке (effectId=${PEQ_EFF:-?})"
           else
-            echo "[ПРЕДУПРЕЖДЕНИЕ] S12Peq запущен (effectId=${EFF_ID:-?}), но не виден в активном USB-потоке (запустите музыку)"
+            echo "[ИНФО] S12Peq запущен и подтвердил контроль (effectId=${PEQ_EFF:-?}), ожидает воспроизведения"
           fi
         else
-          echo "[ОШИБКА] Встроенный PEQ не запущен (статус=$(cat "$RUN/peq.state" 2>/dev/null))"
+          echo "[ОШИБКА] Встроенный PEQ не активен (статус=$PEQ_ST)"
           ERR_CNT=$((ERR_CNT + 1))
         fi
       fi
@@ -190,14 +254,16 @@ case "$1" in
         touch "$RUN/reload.req"
         if [ "$(cat "$RUN/dac.state" 2>/dev/null)" = "connected" ]; then
           W=0
-          while [ -f "$RUN/reload.req" ] && [ "$W" -lt 4 ]; do
+          while [ -f "$RUN/reload.req" ] && [ "$W" -lt 5 ]; do
             sleep 1
             W=$((W + 1))
           done
           sleep 1
           ST="$(cat "$RUN/peq.state" 2>/dev/null || echo unknown)"
           echo "Профиль PEQ: $2 | Статус: $ST"
-          [ -s "$RUN/peq.log" ] && [ "$2" != "off" ] && echo "  -> $(head -n 1 "$RUN/peq.log")"
+          if [ -s "$RUN/peq.log" ] && [ "$2" != "off" ]; then
+            echo "  -> $(head -n 1 "$RUN/peq.log")"
+          fi
         else
           echo "Профиль '$2' сохранён (применится при подключении DT01 PRO)"
         fi
@@ -212,20 +278,19 @@ case "$1" in
     esac
     ;;
   rebuild)
-    rm -rf "$STATE/patched" "$STATE/stock.sha256"
+    rm -rf "$STATE/patched" "$STATE/build.sig" "$STATE/stock.sha256"
     echo "Кэш ODM-оверлеев очищен. Отключите ЦАП и перезагрузите телефон."
     ;;
   disable)
     touch "$MODDIR/disable"
-    # Ждём штатной остановки service.sh (до 4с), затем страхуем вручную
     W=0
-    while [ "$W" -lt 4 ]; do
+    while [ "$W" -lt 5 ]; do
       [ "$(cat "$RUN/peq.state" 2>/dev/null)" = "disabled" ] && break
       sleep 1
       W=$((W + 1))
     done
     peq_stop
-    restore_orig_settings
+    restore_orig_settings || true
     echo "Модуль ВЫКЛЮЧЕН, PEQ остановлен, настройки восстановлены. Отключите ЦАП и перезагрузите телефон."
     ;;
   enable)
@@ -241,7 +306,7 @@ case "$1" in
     ;;
   *)
     echo "Использование: s12audio [команда]"
-    echo "  status          - состояние тракта, ЦАПа, маршрута и PEQ"
+    echo "  status          - компактный статус всех подтверждённых параметров"
     echo "  verify          - полная диагностика модуля (код возврата 0/1)"
     echo "  eq <профиль>    - переключить PEQ на лету (clean | custom | off)"
     echo "  rebuild         - пересобрать ODM-оверлеи после OTA"

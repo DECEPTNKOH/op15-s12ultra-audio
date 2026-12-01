@@ -3,29 +3,29 @@ MODDIR="${0%/*}"
 . "$MODDIR/common.sh"
 
 mkdir -p "$STATE" "$RUN"
+rm -f "$RUN/overlays.ready"
 : > "$LOG"
 log_msg "=== Старт post-fs-data ($(get_mod_version)) ==="
 
 if [ -f "$STATE/watchdog_tripped" ]; then
   log_msg "Пропуск монтирования ODM: ранее сработал Watchdog"
+  atomic_write "$RUN/overlays.state" "watchdog_skipped"
   exit 0
 fi
 
+CUR_SIG="$(compute_build_sig)"
+OLD_SIG="$(cat "$STATE/build.sig" 2>/dev/null || true)"
+
 NEED_GEN=0
-if [ ! -f "$DST_FX" ] || [ ! -f "$DST_POL" ] || [ ! -f "$DST_VOL" ]; then
-  NEED_GEN=1
-elif [ -f "$STATE/stock.sha256" ]; then
-  if ! sha256sum -c "$STATE/stock.sha256" >/dev/null 2>&1; then
-    NEED_GEN=1
-  fi
-else
+if [ ! -f "$DST_FX" ] || [ ! -f "$DST_POL" ] || [ ! -f "$DST_VOL" ] || [ "$CUR_SIG" != "$OLD_SIG" ]; then
   NEED_GEN=1
 fi
 
 if [ "$NEED_GEN" = "1" ]; then
-  log_msg "Генерация ODM-оверлеев из актуальной прошивки..."
+  log_msg "Генерация ODM-оверлеев (v$PATCHER_VER) из актуальной прошивки..."
   if ! generate_overlays; then
     log_msg "ОТКАТ: генерация оверлеев не прошла валидацию, система запускается на стоке"
+    atomic_write "$RUN/overlays.state" "gen_failed"
     exit 0
   fi
 fi
@@ -58,6 +58,15 @@ if [ "$MOUNT_ERR" -eq 0 ]; then
 fi
 
 if [ "$MOUNT_ERR" -ne 0 ]; then
-  log_msg "ОТКАТ: частичное монтирование отменено, размонтирую все оверлеи"
-  unmount_all_overlays || true
+  log_msg "ОТКАТ: частичное монтирование отменено, размонтирую все собственные оверлеи"
+  if unmount_all_overlays; then
+    atomic_write "$RUN/overlays.state" "mount_rolled_back"
+  else
+    atomic_write "$RUN/overlays.state" "rollback_failed"
+  fi
+  exit 0
 fi
+
+atomic_write "$RUN/overlays.ready" "1"
+atomic_write "$RUN/overlays.state" "ready"
+log_msg "Все 3 ODM-оверлея готовы (overlays.ready=1)"

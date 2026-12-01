@@ -7,6 +7,8 @@ export PATH="/data/adb/ksu/bin:/system/bin:/vendor/bin:/odm/bin:$PATH"
 : "${RUN:=/dev/.s12audio}"
 : "${PATCH_DIR:=$STATE/patched}"
 : "${LOG:=$STATE/module.log}"
+: "${SETTINGS_BIN:=/system/bin/settings}"
+: "${PATCHER_VER:=3.2}"
 
 : "${SRC_FX:=/odm/etc/audio_effects_config.xml}"
 : "${SRC_POL:=/odm/etc/audio/audio_module_config_primary.xml}"
@@ -26,7 +28,6 @@ get_mod_version() {
 log_msg() {
   mkdir -p "$STATE"
   printf '[%s] %s\n' "$(date '+%m-%d %H:%M:%S')" "$*" >> "$LOG"
-  # Ограничиваем размер файла журнала (ротация при >300 строках)
   LINES="$(wc -l < "$LOG" 2>/dev/null || echo 0)"
   if [ "$LINES" -gt 300 ] 2>/dev/null; then
     tail -n 200 "$LOG" > "${LOG}.tmp" 2>/dev/null && mv "${LOG}.tmp" "$LOG" 2>/dev/null || true
@@ -51,6 +52,14 @@ run_timeout() {
   fi
 }
 
+get_uptime_sec() {
+  if [ -r /proc/uptime ]; then
+    run_awk '{ print int($1) }' /proc/uptime 2>/dev/null
+  else
+    date +%s
+  fi
+}
+
 atomic_write() {
   AW_DST="$1"
   AW_VAL="$2"
@@ -58,14 +67,23 @@ atomic_write() {
   printf '%s\n' "$AW_VAL" > "${AW_DST}.tmp" && mv "${AW_DST}.tmp" "$AW_DST"
 }
 
-is_mounted() {
-  grep -Fq " $1 " /proc/mounts 2>/dev/null
+compute_build_sig() {
+  printf 'PATCHER_VER=%s\n' "$PATCHER_VER"
+  sha256sum "$SRC_FX" "$SRC_POL" "$SRC_VOL" 2>/dev/null
+}
+
+is_our_mount() {
+  M_TGT="$1"
+  if [ -r /proc/self/mountinfo ]; then
+    run_awk -v tgt="$M_TGT" '$5 == tgt && $4 ~ /s12audio\/patched\// { found=1 } END { exit !found }' /proc/self/mountinfo 2>/dev/null
+    return $?
+  fi
+  grep -Fq " $M_TGT " /proc/mounts 2>/dev/null
 }
 
 generate_overlays() {
   mkdir -p "$PATCH_DIR"
 
-  # Все 3 исходных файла обязательны
   for S_FILE in "$SRC_FX" "$SRC_POL" "$SRC_VOL"; do
     if [ ! -f "$S_FILE" ]; then
       log_msg "ОШИБКА: отсутствует исходный файл $S_FILE"
@@ -76,7 +94,7 @@ generate_overlays() {
   CNT_FILE="${PATCH_DIR}/.cnt"
   rm -f "$CNT_FILE" "${DST_FX}.tmp" "${DST_POL}.tmp" "${DST_VOL}.tmp"
 
-  # 1. Удаление Oplus AudioX с проверкой счётчика замен и сохранности DynamicsProcessing
+  # 1. Удаление Oplus AudioX с проверкой структуры и сохранности DynamicsProcessing
   run_awk -v cf="$CNT_FILE" '
     /oplus_audiox_sw/ || /oplusaudiox/ { rem++; next }
     { print }
@@ -87,8 +105,9 @@ generate_overlays() {
 
   if [ ! -s "${DST_FX}.tmp" ] \
      || [ "$FX_REM" -lt 1 ] 2>/dev/null \
+     || ! grep -q "<audio_effects_conf" "${DST_FX}.tmp" \
      || ! grep -q "</audio_effects_conf>" "${DST_FX}.tmp" \
-     || ! grep -qi "dynamics_processing\|dynamicsprocessing" "${DST_FX}.tmp"; then
+     || ! grep -Eqi "dynamics_processing|dynamicsprocessing" "${DST_FX}.tmp"; then
     rm -f "${DST_FX}.tmp"
     log_msg "ОШИБКА: валидация $DST_FX провалена (удалено строк=$FX_REM)"
     return 1
@@ -130,6 +149,7 @@ generate_overlays() {
      || [ "$DB_HIT" -lt 1 ] 2>/dev/null \
      || [ "$USB_HIT" -lt 1 ] 2>/dev/null \
      || [ "$SPAT_HIT" -lt 1 ] 2>/dev/null \
+     || ! grep -q "<modules" "${DST_POL}.tmp" \
      || ! grep -q "</modules>" "${DST_POL}.tmp"; then
     rm -f "${DST_FX}.tmp" "${DST_POL}.tmp"
     log_msg "ОШИБКА: валидация $DST_POL провалена (db=$DB_HIT usb=$USB_HIT spat=$SPAT_HIT)"
@@ -179,18 +199,18 @@ generate_overlays() {
   if [ ! -s "${DST_VOL}.tmp" ] \
      || [ "$UV_HIT" -ne 1 ] 2>/dev/null \
      || [ "$SRC_REFS" != "$DST_REFS" ] \
+     || ! grep -q "</volumeTables>" "${DST_VOL}.tmp" \
      || ! grep -q "80,0" "${DST_VOL}.tmp"; then
     rm -f "${DST_FX}.tmp" "${DST_POL}.tmp" "${DST_VOL}.tmp"
     log_msg "ОШИБКА: валидация $DST_VOL провалена (uv=$UV_HIT refs=$SRC_REFS/$DST_REFS)"
     return 1
   fi
 
-  # Атомарная фиксация всех 3 файлов только после прохождения всех проверок
   mv "${DST_FX}.tmp" "$DST_FX"
   mv "${DST_POL}.tmp" "$DST_POL"
   mv "${DST_VOL}.tmp" "$DST_VOL"
-  sha256sum "$SRC_FX" "$SRC_POL" "$SRC_VOL" > "$STATE/stock.sha256" 2>/dev/null || true
-  log_msg "Оверлеи сгенерированы: fx(-$FX_REM), pol(db=$DB_HIT,usb=$USB_HIT,spat=$SPAT_HIT), vol(uv=$UV_HIT)"
+  compute_build_sig > "$STATE/build.sig"
+  log_msg "Оверлеи сгенерированы (v$PATCHER_VER): fx(-$FX_REM), pol(db=$DB_HIT,usb=$USB_HIT,spat=$SPAT_HIT), vol(uv=$UV_HIT)"
   return 0
 }
 
@@ -198,26 +218,26 @@ bind_one() {
   B_SRC="$1"
   B_DST="$2"
   [ -f "$B_SRC" ] && [ -f "$B_DST" ] || return 1
-  chmod 0644 "$B_DST"
-  chown 0:0 "$B_DST"
+  chmod 0644 "$B_DST" || return 1
+  chown 0:0 "$B_DST" || return 1
   # shellcheck disable=SC2012
   B_CTX="$(ls -Z "$B_SRC" 2>/dev/null | run_awk '{print $1}')"
-  if [ -n "$B_CTX" ]; then
-    chcon "$B_CTX" "$B_DST" 2>/dev/null || chcon --reference="$B_SRC" "$B_DST" 2>/dev/null || true
-  else
-    chcon --reference="$B_SRC" "$B_DST" 2>/dev/null || true
+  if [ -n "$B_CTX" ] && [ "$B_CTX" != "?" ]; then
+    if ! chcon "$B_CTX" "$B_DST" 2>/dev/null; then
+      chcon --reference="$B_SRC" "$B_DST" 2>/dev/null || log_msg "ПРЕДУПРЕЖДЕНИЕ: не удалось выставить SELinux-контекст $B_CTX на $B_DST"
+    fi
   fi
   mount --bind "$B_DST" "$B_SRC" || return 1
-  is_mounted "$B_SRC" && [ -r "$B_SRC" ]
+  is_our_mount "$B_SRC" && [ -r "$B_SRC" ]
 }
 
 unmount_all_overlays() {
   UM_OK=0
   for M_TGT in "$SRC_FX" "$SRC_POL" "$SRC_VOL"; do
-    if is_mounted "$M_TGT"; then
+    if is_our_mount "$M_TGT"; then
       umount "$M_TGT" 2>/dev/null || umount -l "$M_TGT" 2>/dev/null || true
-      if is_mounted "$M_TGT"; then
-        log_msg "ПРЕДУПРЕЖДЕНИЕ: не удалось размонтировать $M_TGT"
+      if is_our_mount "$M_TGT"; then
+        log_msg "ОШИБКА: не удалось размонтировать собственный оверлей $M_TGT"
         UM_OK=1
       fi
     fi
@@ -225,10 +245,58 @@ unmount_all_overlays() {
   return "$UM_OK"
 }
 
+# --- Точный разбор маршрута звука из дампа AudioFlinger ---
+detect_audio_route_from_file() {
+  AF_FILE="$1"
+  [ -s "$AF_FILE" ] || { echo "unknown"; return 1; }
+  run_awk '
+    function flush_blk() {
+      if (!in_blk) return
+      if (dev ~ /USB_HEADSET|USB_DEVICE/) usb_open=1
+      if (active) {
+        if (dev ~ /BLUETOOTH_A2DP|BLE_HEADSET|BLE_SPEAKER|BLUETOOTH_SCO/) bt_act=1
+        else if (dev ~ /USB_HEADSET|USB_DEVICE/) usb_act=1
+        else if (dev !~ /Empty device/ && dev != "") other_act=1
+      }
+      in_blk=0; active=0; dev=""
+    }
+    /^Output thread / {
+      flush_blk()
+      seen_thread=1; in_blk=1; active=0; dev=""
+      next
+    }
+    in_blk && /Standby: no/ { active=1 }
+    in_blk && /Output devices:/ { dev=$0 }
+    in_blk && /Local log:/ { flush_blk() }
+    END {
+      flush_blk()
+      if (!seen_thread) print "unknown"
+      else if (usb_act && (bt_act || other_act)) print "mixed"
+      else if (bt_act) print "bt"
+      else if (other_act) print "other"
+      else if (usb_act) print "usb"
+      else if (usb_open) print "idle"
+      else print "idle"
+    }
+  ' "$AF_FILE"
+}
+
+verify_mixer_148() {
+  printf '%s\n' "$1" | run_awk '
+    {
+      sub(/\(.*$/, "")
+      gsub(/,/, " ")
+      c=0
+      for (i=1; i<=NF; i++) if ($i == "148") c++
+      if (c >= 2) ok=1
+    }
+    END { exit !ok }
+  '
+}
+
 # --- Безопасное управление процессом S12Peq (PID + starttime) ---
 get_proc_starttime() {
   [ -r "/proc/$1/stat" ] || return 1
-  # Поле 22 (starttime), безопасно к пробелам в comm внутри скобок (...)
   run_awk '{ sub(/^.*\)[[:space:]]+/, ""); print $20 }' "/proc/$1/stat" 2>/dev/null
 }
 
@@ -261,9 +329,9 @@ peq_stop() {
   rm -f "$RUN/peq.pid" "$RUN/peq.starttime"
 }
 
-# --- Сохранение и точное восстановление системных настроек ---
+# --- Транзакционное сохранение и восстановление системных настроек ---
 read_setting_raw() {
-  RS_VAL="$(/system/bin/settings get "$1" "$2" 2>/dev/null || true)"
+  RS_VAL="$("$SETTINGS_BIN" get "$1" "$2" 2>/dev/null || true)"
   if [ -z "$RS_VAL" ] || [ "$RS_VAL" = "null" ]; then
     echo "__UNSET__"
   else
@@ -273,42 +341,70 @@ read_setting_raw() {
 
 write_setting_exact() {
   if [ "$3" = "__UNSET__" ]; then
-    /system/bin/settings delete "$1" "$2" >/dev/null 2>&1 || true
+    "$SETTINGS_BIN" delete "$1" "$2" >/dev/null 2>&1
   else
-    /system/bin/settings put "$1" "$2" "$3" >/dev/null 2>&1 || true
+    "$SETTINGS_BIN" put "$1" "$2" "$3" >/dev/null 2>&1
   fi
 }
 
-save_orig_settings_once() {
-  [ -f "$STATE/orig_settings.env" ] && return 0
+begin_dac_settings_tx() {
   mkdir -p "$STATE"
-  O_DIRAC="$(read_setting_raw system oplus_customize_dirac_sound_effect)"
-  O_GEQ="$(read_setting_raw system system_dolby_geq_state)"
-  O_HOLO="$(read_setting_raw secure holo_audio_switch)"
-  O_SAFE="$(read_setting_raw global audio_safe_volume_state)"
-  {
-    printf "ORIG_DIRAC='%s'\n" "$O_DIRAC"
-    printf "ORIG_GEQ='%s'\n" "$O_GEQ"
-    printf "ORIG_HOLO='%s'\n" "$O_HOLO"
-    printf "ORIG_SAFE='%s'\n" "$O_SAFE"
-  } > "$STATE/orig_settings.env.tmp" && mv "$STATE/orig_settings.env.tmp" "$STATE/orig_settings.env"
-  log_msg "Сохранены исходные настройки: dirac=$O_DIRAC geq=$O_GEQ holo=$O_HOLO safe_vol=$O_SAFE"
+  # Новый снимок делается только если нет незавершённой транзакции
+  if [ ! -f "$STATE/settings_tx.pending" ]; then
+    O_DIRAC="$(read_setting_raw system oplus_customize_dirac_sound_effect)"
+    O_GEQ="$(read_setting_raw system system_dolby_geq_state)"
+    O_HOLO="$(read_setting_raw secure holo_audio_switch)"
+    O_SAFE="$(read_setting_raw global audio_safe_volume_state)"
+    {
+      printf "ORIG_DIRAC='%s'\n" "$O_DIRAC"
+      printf "ORIG_GEQ='%s'\n" "$O_GEQ"
+      printf "ORIG_HOLO='%s'\n" "$O_HOLO"
+      printf "ORIG_SAFE='%s'\n" "$O_SAFE"
+    } > "$STATE/orig_settings.env.tmp" && mv "$STATE/orig_settings.env.tmp" "$STATE/orig_settings.env"
+    # Маркер транзакции ставится ДО изменения настроек
+    atomic_write "$STATE/settings_tx.pending" "1"
+    log_msg "Открыта транзакция настроек: dirac=$O_DIRAC geq=$O_GEQ holo=$O_HOLO safe_vol=$O_SAFE"
+  fi
+
+  TX_ERR=0
+  "$SETTINGS_BIN" put system oplus_customize_dirac_sound_effect 0 >/dev/null 2>&1 || TX_ERR=1
+  "$SETTINGS_BIN" put system system_dolby_geq_state 0 >/dev/null 2>&1 || TX_ERR=1
+  "$SETTINGS_BIN" put secure holo_audio_switch 0 >/dev/null 2>&1 || TX_ERR=1
+  "$SETTINGS_BIN" put global audio_safe_volume_state 2 >/dev/null 2>&1 || TX_ERR=1
+  if [ "$TX_ERR" -ne 0 ]; then
+    log_msg "ПРЕДУПРЕЖДЕНИЕ: часть системных флагов Oplus/safe_vol не применилась"
+  fi
+  return "$TX_ERR"
 }
 
 restore_orig_settings() {
-  [ -f "$STATE/dac_settings_applied" ] || return 0
-  if [ -f "$STATE/orig_settings.env" ]; then
-    ORIG_DIRAC="__UNSET__"
-    ORIG_GEQ="__UNSET__"
-    ORIG_HOLO="__UNSET__"
-    ORIG_SAFE="__UNSET__"
-    # shellcheck disable=SC1090
-    . "$STATE/orig_settings.env"
-    write_setting_exact system oplus_customize_dirac_sound_effect "$ORIG_DIRAC"
-    write_setting_exact system system_dolby_geq_state "$ORIG_GEQ"
-    write_setting_exact secure holo_audio_switch "$ORIG_HOLO"
-    write_setting_exact global audio_safe_volume_state "$ORIG_SAFE"
-    log_msg "Восстановлены исходные настройки пользователя"
+  if [ ! -f "$STATE/settings_tx.pending" ] && [ ! -f "$STATE/orig_settings.env" ]; then
+    return 0
   fi
-  rm -f "$STATE/dac_settings_applied"
+  if [ ! -f "$STATE/orig_settings.env" ]; then
+    log_msg "ПРЕДУПРЕЖДЕНИЕ: найден маркер транзакции без файла снимка orig_settings.env"
+    rm -f "$STATE/settings_tx.pending"
+    return 1
+  fi
+
+  ORIG_DIRAC="__UNSET__"
+  ORIG_GEQ="__UNSET__"
+  ORIG_HOLO="__UNSET__"
+  ORIG_SAFE="__UNSET__"
+  # shellcheck disable=SC1090
+  . "$STATE/orig_settings.env"
+
+  REST_ERR=0
+  write_setting_exact system oplus_customize_dirac_sound_effect "$ORIG_DIRAC" || REST_ERR=1
+  write_setting_exact system system_dolby_geq_state "$ORIG_GEQ" || REST_ERR=1
+  write_setting_exact secure holo_audio_switch "$ORIG_HOLO" || REST_ERR=1
+  write_setting_exact global audio_safe_volume_state "$ORIG_SAFE" || REST_ERR=1
+
+  if [ "$REST_ERR" -eq 0 ]; then
+    rm -f "$STATE/settings_tx.pending" "$STATE/orig_settings.env"
+    log_msg "Транзакция настроек закрыта: исходные значения восстановлены"
+    return 0
+  fi
+  log_msg "ОШИБКА: не удалось восстановить часть настроек, снимок сохранён для повтора"
+  return 1
 }

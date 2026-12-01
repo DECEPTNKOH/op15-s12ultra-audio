@@ -6,7 +6,7 @@ MOD_VER="$(grep '^version=' "$MODPATH/module.prop" 2>/dev/null | cut -d= -f2)"
 
 ui_print "=============================================="
 ui_print "  OP15 Чистый USB-звук (S12 Ultra / DT01 PRO) "
-ui_print "  Версия: ${MOD_VER:-v3.1}                    "
+ui_print "  Версия: ${MOD_VER:-v3.2}                    "
 ui_print "=============================================="
 
 MODEL="$(getprop ro.product.model)"
@@ -17,12 +17,10 @@ ui_print "- Устройство: ${MODEL:-неизвестно} / ${DEVICE:-?} 
 
 STATE="/data/adb/s12audio"
 
-# Строгая проверка целевого устройства (обход только через ручной флаг force_install)
 if [ "$MODEL" != "CPH2747" ] && [ ! -f "$STATE/force_install" ]; then
   abort "! Ошибка: модуль предназначен строго для OnePlus 15 (CPH2747). Для принудительной установки создайте $STATE/force_install"
 fi
 
-# Проверка наличия всех 3 обязательных файлов /odm и ключевых XML-узлов
 REQ_FX="/odm/etc/audio_effects_config.xml"
 REQ_POL="/odm/etc/audio/audio_module_config_primary.xml"
 REQ_VOL="/odm/etc/audio/default_volume_tables.xml"
@@ -41,6 +39,7 @@ if grep -Fq " $REQ_FX " /proc/mounts 2>/dev/null; then
 elif ! grep -Eq 'oplus_audiox_sw|oplusaudiox' "$REQ_FX"; then
   abort "! Ошибка: в $REQ_FX не найдена секция Oplus AudioX — структура прошивки отличается"
 fi
+
 if ! grep -q 'name="deep_buffer_out"' "$REQ_POL" || ! grep -q 'tagName="usb_headset"' "$REQ_POL"; then
   abort "! Ошибка: в $REQ_POL не найдены порты deep_buffer_out / usb_headset"
 fi
@@ -55,8 +54,7 @@ if [ ! -f /sdcard/S12_Ultra_Custom_PEQ.txt ]; then
   cp "$MODPATH/presets/clean.txt" /sdcard/S12_Ultra_Custom_PEQ.txt 2>/dev/null || true
 fi
 
-# Сбрасываем кэш оверлеев для перегенерации из актуального /odm
-rm -rf "$STATE/patched" "$STATE/stock.sha256" "$STATE/watchdog_tripped"
+rm -rf "$STATE/patched" "$STATE/build.sig" "$STATE/stock.sha256" "$STATE/watchdog_tripped"
 
 chmod 0755 \
   "$MODPATH/common.sh" \
@@ -76,7 +74,6 @@ if [ -d /data/adb/ksu/bin ]; then
   ui_print "- Утилита s12audio подключена в /data/adb/ksu/bin/s12audio"
 fi
 
-# Безопасная обёртка для Termux с экранированием аргументов и сохранением владельца
 TERMUX_DIR="/data/data/com.termux/files/usr/bin"
 TERMUX_BIN="$TERMUX_DIR/s12audio"
 if [ -d "$TERMUX_DIR" ]; then
@@ -96,7 +93,7 @@ TEOF
 fi
 
 ui_print "----------------------------------------------"
-ui_print " Установка v3.1 завершена!"
+ui_print " Установка ${MOD_VER:-v3.2} завершена!"
 ui_print " ВАЖНО: перед перезагрузкой отключите ЦАП     "
 ui_print " DT01 PRO, чтобы встроенный звук занял card0. "
 ui_print "----------------------------------------------"

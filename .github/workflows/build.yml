@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    name: Линтинг, тесты XML, компиляция DEX и упаковка ZIP
+    name: Линтинг, автотесты, компиляция DEX и упаковка ZIP
     runs-on: ubuntu-latest
     outputs:
       zip_name: ${{ steps.pack.outputs.zip_name }}
@@ -39,49 +39,16 @@ jobs:
 
       - name: Проверка синтаксиса (sh -n) и ShellCheck
         run: |
-          for f in module/*.sh module/bin/s12audio; do
+          for f in module/*.sh module/bin/s12audio tests/run_tests.sh; do
             echo "sh -n: $f"
             sh -n "$f"
           done
-          shellcheck -s sh -e SC1091 module/*.sh module/bin/s12audio
+          shellcheck -s sh -e SC1091 module/*.sh module/bin/s12audio tests/run_tests.sh
 
-      - name: Автотест генерации и валидности XML-оверлеев
-        run: |
-          mkdir -p build/xml_test/state
-          STATE="$(pwd)/build/xml_test/state" \
-          PATCH_DIR="$(pwd)/build/xml_test/patched" \
-          LOG="$(pwd)/build/xml_test/test.log" \
-          SRC_FX="$(pwd)/tests/fixtures/audio_effects_config.xml" \
-          SRC_POL="$(pwd)/tests/fixtures/audio_module_config_primary.xml" \
-          SRC_VOL="$(pwd)/tests/fixtures/default_volume_tables.xml" \
-          DST_FX="$(pwd)/build/xml_test/patched/audio_effects_config.xml" \
-          DST_POL="$(pwd)/build/xml_test/patched/audio_module_config_primary.xml" \
-          DST_VOL="$(pwd)/build/xml_test/patched/default_volume_tables.xml" \
-          sh -c '. ./module/common.sh && generate_overlays'
+      - name: Запуск автотестов XML, маршрутов, микшера и транзакций
+        run: ./tests/run_tests.sh
 
-          python3 - <<'PY'
-          import xml.etree.ElementTree as ET
-          base = "build/xml_test/patched"
-
-          fx = ET.parse(f"{base}/audio_effects_config.xml").getroot()
-          fx_str = ET.tostring(fx, encoding="unicode")
-          assert "oplusaudiox" not in fx_str and "oplus_audiox_sw" not in fx_str, "AudioX не удалён"
-          assert "dynamics_processing" in fx_str, "DynamicsProcessing потерян"
-
-          pol = ET.parse(f"{base}/audio_module_config_primary.xml").getroot()
-          pol_str = ET.tostring(pol, encoding="unicode")
-          assert "48000 96000" in pol_str, "96 кГц не добавлены в deep_buffer_out"
-          assert "INT_24_BIT" in pol_str, "24 бит не добавлены на USB"
-          assert "spatializer" not in pol_str, "spatializer не удалён с USB"
-
-          vol = ET.parse(f"{base}/default_volume_tables.xml").getroot()
-          vol_str = ET.tostring(vol, encoding="unicode")
-          assert "80,0" in vol_str and "80,-150" not in vol_str, "USB кривая 0.0 дБ не применилась"
-          assert "DEFAULT_MEDIA_VOLUME_CURVE_SPEAKER" in vol_str, "Кривая динамика повреждена"
-          print("XML-тесты пройдены: все 3 файла корректны по парсеру ElementTree")
-          PY
-
-      - name: Компиляция S12Peq.java -> s12peq.dex против официального android.jar
+      - name: Компиляция S12Peq.java -> s12peq.dex и тесты пресетов
         run: |
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           ANDROID_JAR="$(find "$SDK/platforms" -name android.jar -type f | sort -V | tail -n 1)"
@@ -98,10 +65,30 @@ jobs:
           javac -source 8 -target 8 -Xlint:all,-options -classpath "$ANDROID_JAR" \
             -d build/cls java/src/S12Peq.java
 
+          # Автотесты парсера и антиклиппинга S12Peq.java
+          OUT_CLEAN="$(java -cp "build/cls:${ANDROID_JAR}" S12Peq --validate-only module/presets/clean.txt)"
+          echo "Тест clean.txt: $OUT_CLEAN"
+          echo "$OUT_CLEAN" | grep -q "S12PEQ_VALID преамп=-2.00"
+          echo "$OUT_CLEAN" | grep -q "автозапас=нет"
+
+          OUT_CLAMP="$(java -cp "build/cls:${ANDROID_JAR}" S12Peq --validate-only tests/fixtures/peq_autoclamp.txt)"
+          echo "Тест autoclamp: $OUT_CLAMP"
+          echo "$OUT_CLAMP" | grep -q "автозапас=да"
+
+          RC_EXT=0
+          java -cp "build/cls:${ANDROID_JAR}" S12Peq --validate-only tests/fixtures/peq_extreme_invalid.txt || RC_EXT=$?
+          [ "$RC_EXT" -eq 3 ] || { echo "ОШИБКА: экстремальный пресет не отклонён (код=$RC_EXT)"; exit 1; }
+          echo "[ОК] Экстремальный пресет (>+24 дБ) отклонён с кодом 3"
+
+          RC_Q=0
+          java -cp "build/cls:${ANDROID_JAR}" S12Peq --validate-only tests/fixtures/peq_bad_q.txt || RC_Q=$?
+          [ "$RC_Q" -eq 3 ] || { echo "ОШИБКА: пресет с Q=0 не отклонён (код=$RC_Q)"; exit 1; }
+          echo "[ОК] Пресет с Q=0 отклонён с кодом 3"
+
           "$D8_BIN" --min-api 28 --lib "$ANDROID_JAR" --output build/dex build/cls/*.class
           ls -lh build/dex/classes.dex
 
-      - name: Упаковка прошиваемого архива KernelSU
+      - name: Упаковка и проверка состава прошиваемого ZIP
         id: pack
         run: |
           VERSION="$(grep '^version=' module/module.prop | cut -d= -f2)"
@@ -122,6 +109,12 @@ jobs:
             dist/META-INF/com/google/android/update-binary
 
           (cd dist && zip -r9 "../${ZIP_NAME}" .)
+
+          # Проверка обязательных файлов в итоговом архиве
+          for req in module.prop skip_mount s12peq.dex common.sh customize.sh post-fs-data.sh service.sh action.sh uninstall.sh bin/s12audio presets/clean.txt META-INF/com/google/android/update-binary; do
+            unzip -l "${ZIP_NAME}" | grep -q " ${req}$" || { echo "ОШИБКА: в ZIP отсутствует ${req}"; exit 1; }
+          done
+
           sha256sum "${ZIP_NAME}" > "${ZIP_NAME}.sha256"
           ls -lh "${ZIP_NAME}" "${ZIP_NAME}.sha256"
 
@@ -157,7 +150,7 @@ jobs:
           body: |
             ### OP15 Чистый USB-звук (S12 Ultra / DT01 PRO) — ${{ needs.build.outputs.version }}
 
-            Готовый модуль KernelSU, собранный и проверенный через GitHub Actions (`shellcheck`, XML-валидация, компиляция против официального `android.jar`).
+            Готовый модуль KernelSU, собранный и проверенный через GitHub Actions (`shellcheck`, XML/маршрутные/транзакционные тесты, валидация `S12Peq`, компиляция против официального `android.jar`).
 
             **Установка:**
             1. Скачайте `${{ needs.build.outputs.zip_name }}`.

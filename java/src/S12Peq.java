@@ -11,6 +11,7 @@ public class S12Peq {
     private static final int EXIT_CONTROL_LOST = 4;
 
     private static final int MAX_FILTERS = 32;
+    private static final double MIN_PREAMP_DB = -24.0;
     private static final double[] CUTOFFS = {
         25, 32, 40, 50, 63, 80, 100, 125,
         160, 200, 250, 315, 400, 500, 630, 800,
@@ -91,17 +92,24 @@ public class S12Peq {
     }
 
     public static void main(String[] args) {
-        if (args.length < 2) {
-            System.err.println("Использование: S12Peq <файл_пресета> <id_сессии>");
-            System.exit(EXIT_ARGS);
-        }
+        boolean validateOnly = false;
+        String peqPath;
+        int sessionId = 0;
 
-        String peqPath = args[0];
-        final int sessionId;
-        try {
-            sessionId = Integer.parseInt(args[1]);
-        } catch (NumberFormatException e) {
-            System.err.println("S12PEQ_ERR некорректный id_сессии: " + args[1]);
+        if (args.length == 2 && "--validate-only".equals(args[0])) {
+            validateOnly = true;
+            peqPath = args[1];
+        } else if (args.length >= 2) {
+            peqPath = args[0];
+            try {
+                sessionId = Integer.parseInt(args[1]);
+            } catch (NumberFormatException e) {
+                System.err.println("S12PEQ_ERR некорректный id_сессии: " + args[1]);
+                System.exit(EXIT_ARGS);
+                return;
+            }
+        } else {
+            System.err.println("Использование: S12Peq <файл_пресета> <id_сессии> | S12Peq --validate-only <файл_пресета>");
             System.exit(EXIT_ARGS);
             return;
         }
@@ -113,7 +121,7 @@ public class S12Peq {
         double[] fQ = new double[MAX_FILTERS];
         int fCount = 0;
 
-        // 1. Строгий разбор и валидация пресета до инициализации эффекта
+        // 1. Строгий разбор и валидация пресета до запуска DSP
         BufferedReader br = null;
         try {
             br = new BufferedReader(new FileReader(peqPath));
@@ -129,7 +137,7 @@ public class S12Peq {
                     if (p.length < 2) {
                         throw new IllegalArgumentException("Строка " + lineNo + ": отсутствует значение Preamp");
                     }
-                    preamp = parseFiniteDouble(p[1], "Preamp", -24.0, 12.0, lineNo);
+                    preamp = parseFiniteDouble(p[1], "Preamp", MIN_PREAMP_DB, 12.0, lineNo);
                 } else if (p[0].equalsIgnoreCase("Filter")) {
                     if (p.length < 3) {
                         throw new IllegalArgumentException("Строка " + lineNo + ": неполная строка Filter");
@@ -192,7 +200,7 @@ public class S12Peq {
             }
         }
 
-        // 2. Расчёт 32 полос и проверка суммарного пика усиления (антиклиппинг)
+        // 2. Расчёт 32 полос и строгий расчёт суммарного пика (защита от перегрузки)
         int nBands = CUTOFFS.length;
         double[] bandGains = new double[nBands];
         double maxBoostDb = 0.0;
@@ -204,7 +212,6 @@ public class S12Peq {
             if (db > maxBoostDb) maxBoostDb = db;
         }
 
-        // Дополнительный проход по плотной логарифмической сетке (200 точек)
         double logMin = Math.log(20.0);
         double logMax = Math.log(22000.0);
         for (int s = 0; s < 200; s++) {
@@ -213,11 +220,34 @@ public class S12Peq {
             if (db > maxBoostDb) maxBoostDb = db;
         }
 
+        double requiredPreamp = -maxBoostDb;
+        if (requiredPreamp < MIN_PREAMP_DB) {
+            System.out.println(String.format(
+                    Locale.US,
+                    "S12PEQ_PRESET_ERR суммарный подъём АЧХ (+%.2f дБ) превышает доступный запас предусиления (%.1f дБ)",
+                    maxBoostDb, MIN_PREAMP_DB
+            ));
+            System.out.flush();
+            System.exit(EXIT_PRESET);
+            return;
+        }
+
         double effectivePreamp = preamp;
         boolean autoClamped = false;
         if (effectivePreamp + maxBoostDb > 0.05) {
-            effectivePreamp = Math.max(-24.0, -maxBoostDb);
+            effectivePreamp = requiredPreamp;
             autoClamped = true;
+        }
+
+        if (validateOnly) {
+            System.out.println(String.format(
+                    Locale.US,
+                    "S12PEQ_VALID преамп=%.2f пик=%.2f автозапас=%s фильтров=%d",
+                    effectivePreamp, maxBoostDb, autoClamped ? "да" : "нет", fCount
+            ));
+            System.out.flush();
+            System.exit(0);
+            return;
         }
 
         // 3. Применение эффекта и верификация контроля

@@ -17,7 +17,7 @@ echo "Запрос переключения PEQ: $CUR -> $NEXT"
 
 if [ "$(cat "$RUN/dac.state" 2>/dev/null)" = "connected" ]; then
   W=0
-  while [ -f "$RUN/reload.req" ] && [ "$W" -lt 4 ]; do
+  while [ -f "$RUN/reload.req" ] && [ "$W" -lt 5 ]; do
     sleep 1
     W=$((W + 1))
   done

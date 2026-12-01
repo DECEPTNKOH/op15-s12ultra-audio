@@ -6,6 +6,8 @@ mkdir -p "$STATE" "$RUN"
 
 TARGET_VID="3302"
 TARGET_PID="3344"
+CACHED_DAC=""
+DAC_PATH=""
 
 get_as_pid() {
   pidof audioserver 2>/dev/null | run_awk '{print $1}'
@@ -19,64 +21,43 @@ check_audioserver_health() {
   grep -q "Output thread" "$RUN/.wd_af"
 }
 
+restore_usb_power() {
+  if [ -n "$CACHED_DAC" ] && [ -f "$RUN/usb_power_orig" ] && [ -w "$CACHED_DAC/power/control" ]; then
+    ORIG_PWR="$(cat "$RUN/usb_power_orig" 2>/dev/null || true)"
+    if [ -n "$ORIG_PWR" ]; then
+      echo "$ORIG_PWR" > "$CACHED_DAC/power/control" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$RUN/usb_power_orig"
+}
+
 trigger_watchdog_rollback() {
   REASON="$1"
   log_msg "WATCHDOG АВАРИЙНЫЙ ОТКАТ: $REASON"
   touch "$STATE/watchdog_tripped" "$MODDIR/disable"
+  rm -f "$RUN/overlays.ready"
   atomic_write "$RUN/peq.state" "watchdog_tripped"
   peq_stop
-  restore_orig_settings
+  restore_usb_power
+  restore_orig_settings || true
   if unmount_all_overlays; then
-    log_msg "WATCHDOG: все ODM-оверлеи успешно размонтированы"
+    atomic_write "$RUN/overlays.state" "partial_rollback_reboot_required"
+    log_msg "WATCHDOG: оверлеи размонтированы (полный сброс system.prop после перезагрузки)"
   else
-    log_msg "WATCHDOG: часть оверлеев размонтируется после перезагрузки"
+    atomic_write "$RUN/overlays.state" "rollback_failed"
+    log_msg "WATCHDOG: rollback_failed — часть оверлеев снимется после перезагрузки"
   fi
   killall audioserver 2>/dev/null || true
   exit 1
 }
 
-# --- Ограниченное по времени ожидание загрузки + ранняя защита audioserver ---
-BOOT_WAIT=0
-while [ "$(getprop sys.boot_completed)" != "1" ]; do
-  if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
-    exit 0
-  fi
-  if [ "$BOOT_WAIT" -ge 45 ]; then
-    AS_EARLY="$(getprop init.svc.audioserver)"
-    if [ "$AS_EARLY" != "running" ]; then
-      trigger_watchdog_rollback "audioserver не поднялся при загрузке (статус=$AS_EARLY, ${BOOT_WAIT}с)"
-    fi
-  fi
-  if [ "$BOOT_WAIT" -ge 120 ]; then
-    log_msg "ПРЕДУПРЕЖДЕНИЕ: таймаут ожидания boot_completed (120с), продолжаю проверку audioserver"
-    break
-  fi
-  sleep 2
-  BOOT_WAIT=$((BOOT_WAIT + 2))
-done
-
-if [ -d /data/adb/ksu/bin ]; then
-  ln -sf "$MODDIR/bin/s12audio" /data/adb/ksu/bin/s12audio 2>/dev/null || true
-fi
-
-sleep 12
-if ! check_audioserver_health; then
-  trigger_watchdog_rollback "audioserver не прошёл стартовую проверку (статус=$(getprop init.svc.audioserver))"
-fi
-
-LAST_AS_PID="$(get_as_pid || true)"
-CRASH_CNT=0
-CRASH_WIN_START="$(date +%s)"
-log_msg "Watchdog ОК: audioserver активен (pid=$LAST_AS_PID)"
-
-# --- Вспомогательные функции ЦАПа и маршрутизации ---
-CACHED_DAC=""
-
+# --- Поиск ЦАПа в основном процессе (без подоболочки — кэш сохраняется) ---
 find_dac_sysfs() {
+  DAC_PATH=""
   if [ -n "$CACHED_DAC" ] \
      && [ "$(cat "$CACHED_DAC/idVendor" 2>/dev/null)" = "$TARGET_VID" ] \
      && [ "$(cat "$CACHED_DAC/idProduct" 2>/dev/null)" = "$TARGET_PID" ]; then
-    echo "$CACHED_DAC"
+    DAC_PATH="$CACHED_DAC"
     return 0
   fi
   CACHED_DAC=""
@@ -84,7 +65,7 @@ find_dac_sysfs() {
     [ -f "$d/idVendor" ] && [ -f "$d/idProduct" ] || continue
     if [ "$(cat "$d/idVendor" 2>/dev/null)" = "$TARGET_VID" ] && [ "$(cat "$d/idProduct" 2>/dev/null)" = "$TARGET_PID" ]; then
       CACHED_DAC="$d"
-      echo "$d"
+      DAC_PATH="$d"
       return 0
     fi
   done
@@ -104,74 +85,106 @@ find_usb_card() {
 
 detect_audio_route() {
   if ! run_timeout 4 /system/bin/dumpsys media.audio_flinger > "$RUN/.route_af" 2>/dev/null; then
-    echo "unknown"
     return 1
   fi
-  run_awk '
-    /^Output thread / { active=0; dev=""; deep=0; next }
-    /Standby: no/ { active=1 }
-    /Output devices:/ { dev=$0 }
-    /AUDIO_OUTPUT_FLAG_DEEP_BUFFER/ { deep=1 }
-    /Local log:/ {
-      if (active) {
-        if (dev ~ /BLUETOOTH_A2DP|BLE_HEADSET|BLE_SPEAKER|BLUETOOTH_SCO/) bt=1
-        else if (deep && dev !~ /USB_HEADSET|USB_DEVICE/ && dev !~ /Empty device/) other=1
-      }
-      active=0; dev=""; deep=0
-    }
-    END {
-      if (bt) print "bt"
-      else if (other) print "other"
-      else print "usb"
-    }
-  ' "$RUN/.route_af"
+  ROUTE_OUT="$(detect_audio_route_from_file "$RUN/.route_af")" || return 1
+  [ "$ROUTE_OUT" != "unknown" ] || return 1
+  printf '%s\n' "$ROUTE_OUT"
+  return 0
 }
 
+# --- Ограниченное ожидание загрузки + ранняя защита audioserver ---
+BOOT_WAIT=0
+while [ "$(getprop sys.boot_completed)" != "1" ]; do
+  if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
+    exit 0
+  fi
+  if [ "$BOOT_WAIT" -ge 45 ]; then
+    AS_EARLY="$(getprop init.svc.audioserver)"
+    if [ "$AS_EARLY" != "running" ]; then
+      trigger_watchdog_rollback "audioserver не поднялся при загрузке (статус=$AS_EARLY, ${BOOT_WAIT}с)"
+    fi
+  fi
+  if [ "$BOOT_WAIT" -ge 120 ]; then
+    log_msg "ПРЕДУПРЕЖДЕНИЕ: таймаут ожидания boot_completed (120с), перехожу к проверке audioserver"
+    break
+  fi
+  sleep 2
+  BOOT_WAIT=$((BOOT_WAIT + 2))
+done
+
+if [ -d /data/adb/ksu/bin ]; then
+  ln -sf "$MODDIR/bin/s12audio" /data/adb/ksu/bin/s12audio 2>/dev/null || true
+fi
+
+# Восстанавливаем незавершённую транзакцию настроек после внезапной перезагрузки без ЦАПа
+if [ -f "$STATE/settings_tx.pending" ] && ! find_dac_sysfs; then
+  log_msg "Обнаружена незавершённая транзакция настроек с прошлого запуска — восстанавливаю"
+  restore_orig_settings || true
+fi
+
+# Если ODM-оверлеи не были смонтированы (например, откат после OTA), сервис не вмешивается в сток
+if [ ! -f "$RUN/overlays.ready" ]; then
+  log_msg "ОСТАНОВКА: отсутствует overlays.ready ($(cat "$RUN/overlays.state" 2>/dev/null || echo none)). Профиль USB и PEQ не активированы."
+  atomic_write "$RUN/peq.state" "blocked_no_overlays"
+  exit 0
+fi
+
+sleep 12
+if ! check_audioserver_health; then
+  trigger_watchdog_rollback "audioserver не прошёл стартовую проверку (статус=$(getprop init.svc.audioserver))"
+fi
+
+LAST_AS_PID="$(get_as_pid || true)"
+CRASH_CNT=0
+CRASH_WIN_START="$(get_uptime_sec)"
+BINDER_FAILS=0
+log_msg "Watchdog ОК: audioserver активен (pid=$LAST_AS_PID)"
+
+# --- Инициализация USB-профиля с повторным ожиданием ALSA-карты ---
 apply_dac_profile() {
   DEV_PATH="$1"
   log_msg "Подключён DT01 PRO ($DEV_PATH). Применяю USB-профиль."
 
-  save_orig_settings_once
-  /system/bin/settings put system oplus_customize_dirac_sound_effect 0 2>/dev/null || true
-  /system/bin/settings put system system_dolby_geq_state 0 2>/dev/null || true
-  /system/bin/settings put secure holo_audio_switch 0 2>/dev/null || true
-  /system/bin/settings put global audio_safe_volume_state 2 2>/dev/null || true
-  touch "$STATE/dac_settings_applied"
+  begin_dac_settings_tx || true
 
-  # Отключаем autosuspend ТОЛЬКО на самом ЦАПе (родительский хаб не трогаем)
   if [ -r "$DEV_PATH/power/control" ] && [ -w "$DEV_PATH/power/control" ]; then
     cat "$DEV_PATH/power/control" > "$RUN/usb_power_orig" 2>/dev/null || true
     echo "on" > "$DEV_PATH/power/control" 2>/dev/null || true
   fi
 
-  sleep 1
-  CARD_ID="$(find_usb_card || true)"
-  if [ -n "$CARD_ID" ] && command -v tinymix >/dev/null 2>&1; then
-    if tinymix -D "$CARD_ID" "PCM Playback Switch" 1 >/dev/null 2>&1 \
-       && tinymix -D "$CARD_ID" "PCM Playback Volume" 148 148 >/dev/null 2>&1; then
-      READBACK="$(tinymix -D "$CARD_ID" "PCM Playback Volume" 2>/dev/null || true)"
-      if echo "$READBACK" | grep -q "148"; then
-        log_msg "Микшер CX31993 (card$CARD_ID) подтверждён: $READBACK"
-      else
-        log_msg "ПРЕДУПРЕЖДЕНИЕ: микшер card$CARD_ID вернул неожиданное значение: $READBACK"
+  atomic_write "$RUN/mixer.state" "pending"
+  MIX_TRY=0
+  MIX_OK=0
+  while [ "$MIX_TRY" -lt 5 ]; do
+    CARD_ID="$(find_usb_card || true)"
+    if [ -n "$CARD_ID" ] && command -v tinymix >/dev/null 2>&1; then
+      if tinymix -D "$CARD_ID" "PCM Playback Switch" 1 >/dev/null 2>&1 \
+         && tinymix -D "$CARD_ID" "PCM Playback Volume" 148 148 >/dev/null 2>&1; then
+        READBACK="$(tinymix -D "$CARD_ID" "PCM Playback Volume" 2>/dev/null || true)"
+        if verify_mixer_148 "$READBACK"; then
+          MIX_OK=1
+          atomic_write "$RUN/mixer.state" "148/148"
+          log_msg "Микшер CX31993 (card$CARD_ID) подтверждён по обоим каналам: $READBACK"
+          break
+        fi
+        log_msg "Попытка #$((MIX_TRY + 1)): микшер card$CARD_ID вернул '$READBACK'"
       fi
-    else
-      log_msg "ПРЕДУПРЕЖДЕНИЕ: сбой установки tinymix для card$CARD_ID"
     fi
+    MIX_TRY=$((MIX_TRY + 1))
+    sleep 1
+  done
+
+  if [ "$MIX_OK" -ne 1 ]; then
+    atomic_write "$RUN/mixer.state" "unverified"
+    log_msg "ПРЕДУПРЕЖДЕНИЕ: не удалось подтвердить 148/148 на CX31993 за 5 попыток"
   fi
 }
 
-restore_usb_power() {
-  if [ -n "$CACHED_DAC" ] && [ -f "$RUN/usb_power_orig" ] && [ -w "$CACHED_DAC/power/control" ]; then
-    ORIG_PWR="$(cat "$RUN/usb_power_orig" 2>/dev/null || true)"
-    [ -n "$ORIG_PWR" ] && echo "$ORIG_PWR" > "$CACHED_DAC/power/control" 2>/dev/null || true
-  fi
-  rm -f "$RUN/usb_power_orig"
-}
-
-# --- Единственный владелец жизненного цикла S12Peq ---
+# --- Единый владелец жизненного цикла S12Peq (монотонный backoff) ---
 PEQ_FAILS=0
 PEQ_NEXT_TRY=0
+PEQ_STARTED_AT=0
 PEQ_STATE="stopped"
 
 set_peq_state() {
@@ -195,11 +208,11 @@ schedule_peq_backoff() {
     6) DELAY=30 ;;
     *)
       set_peq_state "failed"
-      log_msg "PEQ переведён в состояние failed после 6 неудач подряд (ожидание смены пресета или переподключения ЦАПа)"
+      log_msg "PEQ переведён в состояние failed после 6 неудач подряд"
       return 0
       ;;
   esac
-  PEQ_NEXT_TRY=$(( $(date +%s) + DELAY ))
+  PEQ_NEXT_TRY=$(( $(get_uptime_sec) + DELAY ))
   set_peq_state "retrying"
   log_msg "Повтор запуска PEQ #$PEQ_FAILS через ${DELAY}с"
 }
@@ -236,13 +249,12 @@ start_peq_owned() {
   atomic_write "$RUN/peq.pid" "$NEW_PID"
   atomic_write "$RUN/peq.starttime" "${NEW_ST:-0}"
 
-  # Ждём подтверждения S12PEQ_OK (до 3с) или раннего завершения с кодом ошибки
   READY=0
   TRY_W=0
   while [ "$TRY_W" -lt 3 ]; do
     if ! kill -0 "$NEW_PID" 2>/dev/null; then
-      wait "$NEW_PID" 2>/dev/null
-      EXIT_RC=$?
+      EXIT_RC=0
+      wait "$NEW_PID" 2>/dev/null || EXIT_RC=$?
       rm -f "$RUN/peq.pid" "$RUN/peq.starttime"
       ERR_LINE="$(head -n 1 "$RUN/peq.log" 2>/dev/null || true)"
       log_msg "PEQ завершился при старте (код=$EXIT_RC): $ERR_LINE"
@@ -262,7 +274,8 @@ start_peq_owned() {
   done
 
   if [ "$READY" -eq 1 ] && peq_is_running; then
-    reset_peq_backoff
+    # Счётчик ошибок сбросится только после 30с стабильной работы
+    PEQ_STARTED_AT="$(get_uptime_sec)"
     atomic_write "$RUN/peq.active_profile" "$PROF"
     set_peq_state "running"
     log_msg "PEQ запущен (профиль=$PROF, pid=$NEW_PID): $(head -n 1 "$RUN/peq.log")"
@@ -278,9 +291,11 @@ start_peq_owned() {
 # --- Основной цикл ---
 DAC_ACTIVE=-1
 TICK=0
+IDLE_TICKS=0
 CUR_ROUTE="none"
 atomic_write "$RUN/dac.state" "disconnected"
 atomic_write "$RUN/route.state" "none"
+atomic_write "$RUN/mixer.state" "disconnected"
 set_peq_state "stopped"
 
 while true; do
@@ -289,42 +304,41 @@ while true; do
     log_msg "Обнаружено отключение/удаление модуля. Останавливаю PEQ и возвращаю настройки."
     peq_stop
     restore_usb_power
-    restore_orig_settings
+    restore_orig_settings || true
     set_peq_state "disabled"
     rm -f "$RUN/reload.req"
     exit 0
   fi
 
-  # 2. Непрерывный контроль audioserver (каждые ~3-4с)
-  if [ "$((TICK % 3))" -eq 0 ]; then
+  # 2. Контроль PID audioserver
+  CUR_AS_PID="$(get_as_pid || true)"
+  if [ -z "$CUR_AS_PID" ]; then
+    sleep 3
     CUR_AS_PID="$(get_as_pid || true)"
-    if [ -z "$CUR_AS_PID" ]; then
-      sleep 3
-      CUR_AS_PID="$(get_as_pid || true)"
+  fi
+  if [ -z "$CUR_AS_PID" ]; then
+    trigger_watchdog_rollback "audioserver исчез из списка процессов"
+  elif [ "$CUR_AS_PID" != "$LAST_AS_PID" ]; then
+    NOW_UP="$(get_uptime_sec)"
+    if [ "$((NOW_UP - CRASH_WIN_START))" -gt 180 ]; then
+      CRASH_CNT=1
+      CRASH_WIN_START="$NOW_UP"
+    else
+      CRASH_CNT=$((CRASH_CNT + 1))
     fi
-    if [ -z "$CUR_AS_PID" ]; then
-      trigger_watchdog_rollback "audioserver перестал отвечать в процессе работы"
-    elif [ "$CUR_AS_PID" != "$LAST_AS_PID" ]; then
-      NOW_TS="$(date +%s)"
-      if [ "$((NOW_TS - CRASH_WIN_START))" -gt 180 ]; then
-        CRASH_CNT=1
-        CRASH_WIN_START="$NOW_TS"
-      else
-        CRASH_CNT=$((CRASH_CNT + 1))
-      fi
-      log_msg "ПРЕДУПРЕЖДЕНИЕ: перезапуск audioserver ($LAST_AS_PID -> $CUR_AS_PID), сбой #$CRASH_CNT за 180с"
-      LAST_AS_PID="$CUR_AS_PID"
-      peq_stop
-      reset_peq_backoff
-      if [ "$CRASH_CNT" -ge 3 ]; then
-        trigger_watchdog_rollback "циклические падения audioserver ($CRASH_CNT раза за 180с)"
-      fi
+    log_msg "ПРЕДУПРЕЖДЕНИЕ: перезапуск audioserver ($LAST_AS_PID -> $CUR_AS_PID), сбой #$CRASH_CNT за 180с"
+    LAST_AS_PID="$CUR_AS_PID"
+    BINDER_FAILS=0
+    peq_stop
+    reset_peq_backoff
+    if [ "$CRASH_CNT" -ge 3 ]; then
+      trigger_watchdog_rollback "циклические падения audioserver ($CRASH_CNT раза за 180с)"
     fi
   fi
 
-  # 3. Мониторинг ЦАПа DT01 PRO и активного маршрута
-  DAC_PATH="$(find_dac_sysfs || true)"
-  if [ -n "$DAC_PATH" ]; then
+  # 3. Мониторинг ЦАПа DT01 PRO и маршрута
+  if find_dac_sysfs; then
+    IDLE_TICKS=0
     if [ "$DAC_ACTIVE" -ne 1 ]; then
       apply_dac_profile "$DAC_PATH"
       DAC_ACTIVE=1
@@ -333,7 +347,6 @@ while true; do
       TICK=0
     fi
 
-    # Запрос на смену профиля от CLI или Action
     if [ -f "$RUN/reload.req" ]; then
       rm -f "$RUN/reload.req"
       reset_peq_backoff
@@ -342,15 +355,25 @@ while true; do
       TICK=0
     fi
 
-    # Проверка маршрута звука каждые 3с (и сразу при подключении/смене профиля)
-    if [ "$((TICK % 3))" -eq 0 ]; then
-      NEW_ROUTE="$(detect_audio_route || echo "unknown")"
-      if [ "$NEW_ROUTE" != "unknown" ]; then
-        if [ "$NEW_ROUTE" != "$CUR_ROUTE" ]; then
-          log_msg "Маршрут звука: $CUR_ROUTE -> $NEW_ROUTE"
-          CUR_ROUTE="$NEW_ROUTE"
-          atomic_write "$RUN/route.state" "$CUR_ROUTE"
-          [ "$CUR_ROUTE" = "usb" ] && reset_peq_backoff
+    # Проверка маршрута и отзывчивости Binder раз в 4с (и сразу при подключении/смене профиля)
+    if [ "$((TICK % 2))" -eq 0 ]; then
+      if NEW_ROUTE="$(detect_audio_route)"; then
+        BINDER_FAILS=0
+      else
+        NEW_ROUTE="unknown"
+        BINDER_FAILS=$((BINDER_FAILS + 1))
+        log_msg "ПРЕДУПРЕЖДЕНИЕ: сбой опроса AudioFlinger (#$BINDER_FAILS/3)"
+        if [ "$BINDER_FAILS" -ge 3 ]; then
+          trigger_watchdog_rollback "AudioFlinger (Binder) не отвечает 3 раза подряд"
+        fi
+      fi
+
+      if [ "$NEW_ROUTE" != "$CUR_ROUTE" ]; then
+        log_msg "Маршрут звука: $CUR_ROUTE -> $NEW_ROUTE"
+        CUR_ROUTE="$NEW_ROUTE"
+        atomic_write "$RUN/route.state" "$CUR_ROUTE"
+        if [ "$CUR_ROUTE" = "usb" ] || [ "$CUR_ROUTE" = "idle" ]; then
+          reset_peq_backoff
         fi
       fi
     fi
@@ -361,16 +384,24 @@ while true; do
         peq_stop
         set_peq_state "off"
       fi
-    elif [ "$CUR_ROUTE" != "usb" ]; then
+    elif [ "$CUR_ROUTE" != "usb" ] && [ "$CUR_ROUTE" != "idle" ]; then
       if peq_is_running || [ "$PEQ_STATE" != "paused_route" ]; then
         peq_stop
         set_peq_state "paused_route"
       fi
     else
-      if ! peq_is_running; then
+      if peq_is_running; then
+        if [ "$PEQ_FAILS" -gt 0 ]; then
+          NOW_UP="$(get_uptime_sec)"
+          if [ "$((NOW_UP - PEQ_STARTED_AT))" -ge 30 ]; then
+            reset_peq_backoff
+            log_msg "PEQ стабилен более 30с — счётчик повторов сброшен"
+          fi
+        fi
+      else
         if [ "$PEQ_STATE" != "failed" ] && [ "$PEQ_STATE" != "failed_preset" ]; then
-          NOW_TS="$(date +%s)"
-          if [ "$NOW_TS" -ge "$PEQ_NEXT_TRY" ]; then
+          NOW_UP="$(get_uptime_sec)"
+          if [ "$NOW_UP" -ge "$PEQ_NEXT_TRY" ]; then
             start_peq_owned || true
           fi
         fi
@@ -378,28 +409,45 @@ while true; do
     fi
 
     TICK=$((TICK + 1))
-    sleep 1
+    sleep 2
   else
     if [ "$DAC_ACTIVE" -eq 1 ]; then
       log_msg "DT01 PRO отключён. Остановка PEQ и восстановление исходных настроек."
       peq_stop
       restore_usb_power
-      restore_orig_settings
+      restore_orig_settings || true
       CACHED_DAC=""
+      DAC_PATH=""
       reset_peq_backoff
     fi
     if [ "$DAC_ACTIVE" -ne 0 ]; then
-      # При старте без ЦАПа (-1 -> 0) системные настройки НЕ трогаем
       DAC_ACTIVE=0
       CUR_ROUTE="none"
       atomic_write "$RUN/dac.state" "disconnected"
       atomic_write "$RUN/route.state" "none"
+      atomic_write "$RUN/mixer.state" "disconnected"
       set_peq_state "stopped"
     fi
     if [ -f "$RUN/reload.req" ]; then
       rm -f "$RUN/reload.req"
     fi
-    TICK=$((TICK + 3))
-    sleep 4
+    # Повтор закрытия транзакции, если ранее settings вернул ошибку
+    if [ -f "$STATE/settings_tx.pending" ]; then
+      restore_orig_settings || true
+    fi
+    # Раз в ~30с проверяем Binder на зависание audioserver даже без ЦАПа
+    IDLE_TICKS=$((IDLE_TICKS + 1))
+    if [ "$((IDLE_TICKS % 5))" -eq 0 ]; then
+      if check_audioserver_health; then
+        BINDER_FAILS=0
+      else
+        BINDER_FAILS=$((BINDER_FAILS + 1))
+        log_msg "ПРЕДУПРЕЖДЕНИЕ: audioserver не ответил на фоновой проверке (#$BINDER_FAILS/3)"
+        if [ "$BINDER_FAILS" -ge 3 ]; then
+          trigger_watchdog_rollback "audioserver завис в фоновом режиме (Binder не отвечает)"
+        fi
+      fi
+    fi
+    sleep 6
   fi
 done

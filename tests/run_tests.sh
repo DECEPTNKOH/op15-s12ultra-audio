@@ -1,0 +1,134 @@
+#!/bin/sh
+set -e
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+WORK="$ROOT/build/test_run"
+rm -rf "$WORK"
+mkdir -p "$WORK/state" "$WORK/patched" "$WORK/mock"
+
+echo "=== 1. Тест валидной генерации XML-оверлеев ==="
+STATE="$WORK/state" \
+PATCH_DIR="$WORK/patched" \
+LOG="$WORK/test.log" \
+SRC_FX="$ROOT/tests/fixtures/audio_effects_config.xml" \
+SRC_POL="$ROOT/tests/fixtures/audio_module_config_primary.xml" \
+SRC_VOL="$ROOT/tests/fixtures/default_volume_tables.xml" \
+DST_FX="$WORK/patched/audio_effects_config.xml" \
+DST_POL="$WORK/patched/audio_module_config_primary.xml" \
+DST_VOL="$WORK/patched/default_volume_tables.xml" \
+sh -c ". '$ROOT/module/common.sh' && generate_overlays"
+
+python3 - "$WORK/patched" <<'PY'
+import sys, xml.etree.ElementTree as ET
+base = sys.argv[1]
+
+fx = ET.tostring(ET.parse(f"{base}/audio_effects_config.xml").getroot(), encoding="unicode")
+assert "oplusaudiox" not in fx and "oplus_audiox_sw" not in fx, "AudioX не удалён"
+assert "dynamics_processing" in fx, "DynamicsProcessing потерян"
+
+pol = ET.tostring(ET.parse(f"{base}/audio_module_config_primary.xml").getroot(), encoding="unicode")
+assert "48000 96000" in pol, "96 кГц не добавлены в deep_buffer_out"
+assert "INT_24_BIT" in pol, "24 бит не добавлены на USB"
+assert "spatializer" not in pol, "spatializer не удалён с USB"
+
+vol = ET.tostring(ET.parse(f"{base}/default_volume_tables.xml").getroot(), encoding="unicode")
+assert "80,0" in vol and "80,-150" not in vol, "USB кривая 0.0 дБ не применилась"
+assert "DEFAULT_MEDIA_VOLUME_CURVE_SPEAKER" in vol, "Кривая динамика повреждена"
+print("[ОК] Все 3 XML валидны по ElementTree")
+PY
+
+echo "=== 2. Негативный тест повреждённого XML (должен отклоняться) ==="
+if STATE="$WORK/state_bad" \
+   PATCH_DIR="$WORK/patched_bad" \
+   LOG="$WORK/test_bad.log" \
+   SRC_FX="$ROOT/tests/fixtures/broken_audio_effects.xml" \
+   SRC_POL="$ROOT/tests/fixtures/audio_module_config_primary.xml" \
+   SRC_VOL="$ROOT/tests/fixtures/default_volume_tables.xml" \
+   DST_FX="$WORK/patched_bad/audio_effects_config.xml" \
+   DST_POL="$WORK/patched_bad/audio_module_config_primary.xml" \
+   DST_VOL="$WORK/patched_bad/default_volume_tables.xml" \
+   sh -c ". '$ROOT/module/common.sh' && generate_overlays"; then
+  echo "[ОШИБКА] Повреждённый XML ошибочно прошёл валидацию!"
+  exit 1
+fi
+echo "[ОК] Повреждённый XML корректно отклонён"
+
+echo "=== 3. Тест парсера маршрутов AudioFlinger (6 сценариев) ==="
+check_route() {
+  FIX="$1"
+  EXP="$2"
+  GOT="$(sh -c ". '$ROOT/module/common.sh' && detect_audio_route_from_file '$FIX'")"
+  if [ "$GOT" != "$EXP" ]; then
+    echo "[ОШИБКА] $FIX: ожидалось '$EXP', получено '$GOT'"
+    exit 1
+  fi
+  echo "[ОК] $(basename "$FIX") -> $GOT"
+}
+
+check_route "$ROOT/tests/fixtures/af_route_usb.txt" "usb"
+check_route "$ROOT/tests/fixtures/af_route_bt.txt" "bt"
+check_route "$ROOT/tests/fixtures/af_route_other_fast.txt" "other"
+check_route "$ROOT/tests/fixtures/af_route_mixed.txt" "mixed"
+check_route "$ROOT/tests/fixtures/af_route_idle.txt" "idle"
+check_route "$ROOT/tests/fixtures/af_route_empty.txt" "unknown"
+
+echo "=== 4. Тест проверки обоих каналов микшера ==="
+sh -c ". '$ROOT/module/common.sh' && verify_mixer_148 'PCM Playback Volume: 148, 148 (range 0->148)'"
+if sh -c ". '$ROOT/module/common.sh' && verify_mixer_148 'PCM Playback Volume: 148, 120 (range 0->148)'"; then
+  echo "[ОШИБКА] Разбаланс каналов 148/120 ошибочно принят!"
+  exit 1
+fi
+echo "[ОК] Проверка микшера 148/148 работает точно"
+
+echo "=== 5. Тест транзакции сохранения и восстановления настроек ==="
+MOCK_DB="$WORK/mock/settings.db"
+MOCK_BIN="$WORK/mock/settings"
+cat <<'MEOF' > "$MOCK_DB"
+system:oplus_customize_dirac_sound_effect=0
+system:system_dolby_geq_state=1
+global:audio_safe_volume_state=3
+MEOF
+
+cat <<'SEOF' > "$MOCK_BIN"
+#!/bin/sh
+DB="$MOCK_SETTINGS_DB"
+OP="$1"; NS="$2"; KEY="$3"; VAL="$4"
+K="${NS}:${KEY}"
+case "$OP" in
+  get)
+    LINE="$(grep "^${K}=" "$DB" 2>/dev/null | head -n 1 || true)"
+    if [ -n "$LINE" ]; then
+      printf '%s\n' "${LINE#*=}"
+    else
+      echo "null"
+    fi
+    ;;
+  put)
+    grep -v "^${K}=" "$DB" > "${DB}.tmp" 2>/dev/null || true
+    printf '%s=%s\n' "$K" "$VAL" >> "${DB}.tmp"
+    mv "${DB}.tmp" "$DB"
+    ;;
+  delete)
+    grep -v "^${K}=" "$DB" > "${DB}.tmp" 2>/dev/null || true
+    mv "${DB}.tmp" "$DB"
+    ;;
+esac
+SEOF
+chmod 0755 "$MOCK_BIN"
+
+MOCK_SETTINGS_DB="$MOCK_DB" STATE="$WORK/tx_state" LOG="$WORK/tx.log" SETTINGS_BIN="$MOCK_BIN" sh -c "
+  set -e
+  . '$ROOT/module/common.sh'
+  begin_dac_settings_tx
+  [ -f \"\$STATE/settings_tx.pending\" ]
+  [ \"\$(read_setting_raw system oplus_customize_dirac_sound_effect)\" = '0' ]
+  [ \"\$(read_setting_raw secure holo_audio_switch)\" = '0' ]
+  restore_orig_settings
+  [ ! -f \"\$STATE/settings_tx.pending\" ]
+  [ ! -f \"\$STATE/orig_settings.env\" ]
+  [ \"\$(read_setting_raw system oplus_customize_dirac_sound_effect)\" = '0' ]
+  [ \"\$(read_setting_raw system system_dolby_geq_state)\" = '1' ]
+  [ \"\$(read_setting_raw secure holo_audio_switch)\" = '__UNSET__' ]
+  [ \"\$(read_setting_raw global audio_safe_volume_state)\" = '3' ]
+"
+echo "[ОК] Транзакция настроек сохраняет, восстанавливает (включая __UNSET__) и очищает маркер"
